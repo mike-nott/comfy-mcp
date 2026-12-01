@@ -8,15 +8,27 @@ client's socket instead of writing to ComfyUI's output folder.
 from __future__ import annotations
 
 from dataclasses import dataclass
-
 from typing import Protocol
 
 KEY = "qwen21"
 NAME = "Qwen Image 2.1"
+MEDIA = "image"
+
+
+@dataclass
+class Options:
+    """Per-server settings for Qwen Image 2.1: file names as ComfyUI's loaders list them, plus sampling."""
+
+    diffusion_model: str = "qwen_image_2.1_int8_convrot.safetensors"
+    text_encoder: str = "qwen3vl_8b_int8_convrot.safetensors"
+    vae: str = "qwen_image_2.1_vae_bf16.safetensors"
+    steps: int = 25
+    cfg: float = 1.0
+    max_pixels: int = 2_097_152
 
 
 class Files(Protocol):
-    """The three model files, as ComfyUI's loaders list them (see config `[qwen21]`)."""
+    """The three model files, as ComfyUI's loaders list them (see `[servers.<id>.models.qwen21]` in the config)."""
 
     diffusion_model: str
     text_encoder: str
@@ -166,3 +178,12 @@ def edit_graph(
             }
             graph["4"]["inputs"][f"images.image_{i + 1}"] = [scale, 0]
     return graph
+
+
+def required_files(opts: Files) -> dict[tuple[str, str], list[str]]:
+    """Loader (node, input) -> files that must be listed there."""
+    return {("UNETLoader", "unet_name"): [opts.diffusion_model], ("CLIPLoader", "clip_name"): [opts.text_encoder], ("VAELoader", "vae_name"): [opts.vae]}
+
+
+def all_required_nodes(opts: Files) -> tuple[str, ...]:
+    return ("TextEncodeQwenImage21", "SaveImageWebsocket")

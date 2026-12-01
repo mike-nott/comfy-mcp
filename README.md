@@ -1,62 +1,71 @@
 # comfy-mcp
 
-An MCP server that turns a self-hosted [ComfyUI](https://github.com/comfyanonymous/ComfyUI) into one-shot, private media generation for any MCP host. Ask Claude Code, Codex or any other MCP client for an image and get back a preview plus a full-size file on your own machine, with nothing left behind on the server.
+An MCP server that turns your own [ComfyUI](https://github.com/comfyanonymous/ComfyUI) machines into private, one-shot media generation for any MCP host. Ask Claude Code, OMP, Codex, the Claude or ChatGPT desktop apps, or a browser chat UI for an image or a short video, and get back a preview plus the full-size file in your working folder, with nothing left behind on the server.
 
-- Plain parameters, no node graphs: `generate_image`, `edit_image` (one reference or 2–4 references composed), `generate_video` (text, first/last frame, references, references + audio), `server_status`, `list_models`, job tools for long renders.
-- Model-agnostic tool surface: every generation tool takes a `model` key, and each model is a small self-contained recipe with its own config section. Bundled: **Qwen Image 2.1** (`qwen21`) for images and **MiniMax H3** (`minimax_h3`) for video with sound. Music is next (see roadmap).
-- Private by construction: images stream back over the websocket and are **never written to the ComfyUI server's disk**; video goes through ComfyUI's throwaway temp folder and is blanked the moment it has been fetched; reference images and audio use the same temp folder; the prompt's history entry is deleted as soon as the result arrives; this server keeps no logs, cache or transcripts.
-- Always queues politely behind other ComfyUI jobs and reports its position.
-- stdio transport for CLI hosts; optional Streamable HTTP with a bearer token for browser chat UIs.
-
-Developed against a DGX Spark; works with any ComfyUI ≥ 0.36 that has the files for at least one bundled model installed.
+- **Several servers, one tool set.** Configure every ComfyUI you have (a laptop, a GPU box, a second GPU box) with its own models and settings. Each session starts on your default server; say "use the GPU box" and the `use_server` tool switches that session. If a server is down you're told, and nothing changes.
+- **Plain parameters, no node graphs:** `generate_image`, `edit_image` (one picture or up to four references), `generate_video` (text, first/last frame, references, references + audio, with sound), plus `server_status`, `list_models`, `use_server` and job tools for long renders.
+- **Model-agnostic.** Every generation tool takes a `model` key. Each model is a small self-contained recipe; each server says which models it offers and with which files. Bundled: **MiniMax H3 Image** (`minimax_h3_image`), **Qwen Image 2.1** (`qwen21`) and **MiniMax H3** video with sound (`minimax_h3`).
+- **Private by construction.** Images stream back over the websocket and are never written on the server. Video and reference uploads pass through ComfyUI's temp folder and are removed as soon as the job ends: deleted outright when ComfyUI runs on the same machine, overwritten with a blank when it runs elsewhere. History entries are deleted; this server keeps no logs, cache or transcripts.
+- **Polite on shared machines.** Always queues behind other people's ComfyUI jobs and reports its position; can unload models after each job so a co-resident LLM gets its memory back.
+- stdio for local hosts; optional Streamable HTTP with a bearer token for browser chat UIs, with private download links for full-size files.
 
 ## Requirements
 
-- ComfyUI 0.36+ reachable over HTTP, with the model files for at least one bundled model. For `qwen21` that is a Qwen Image 2.1 diffusion model, its Qwen3-VL text encoder and the 2.1 VAE; the defaults expect Comfy-Org's INT8 names (`qwen_image_2.1_int8_convrot`, `qwen3vl_8b_int8_convrot`, `qwen_image_2.1_vae_bf16`), and other precisions or renamed files go in the `[qwen21]` config section. `list_models` tells you what is ready.
-- For video: the MiniMax H3 files (`[minimax_h3]` section: the fl2va and ref2va diffusion models, the Qwen3-VL 32B encoder, the video and audio VAEs and the turbo LoRA) plus the [ComfyUI-VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite) custom node pack, whose Video Combine node is the only built-in-or-common node that can write a video to ComfyUI's temp folder instead of its output folder.
-  The bundled `SaveImageWebsocket` custom node (ships with ComfyUI in `custom_nodes/websocket_image_save.py`) must be enabled.
-- [uv](https://docs.astral.sh/uv/) on the client machine. Python 3.12+ is fetched automatically.
+- One or more ComfyUI servers, version 0.36 or later, reachable over HTTP, each with the files for the models you configure on it. `list_models` tells you what is ready and what is missing.
+  - **MiniMax H3 Image:** the H3 Image diffusion model, the Qwen3-VL 32B H3 text encoder and the H3 Image VAE, and a ComfyUI recent enough to have the `MiniMaxH3ImageConditioning` node.
+  - **Qwen Image 2.1:** the diffusion model, its Qwen3-VL 8B text encoder and the 2.1 VAE (Comfy-Org's INT8 names are the defaults).
+  - **MiniMax H3 video:** the fl2va and ref2va diffusion models (or a fused turbo checkpoint), the Qwen3-VL 32B H3 encoder, the video and audio VAEs, and the [ComfyUI-VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite) node pack. Its Video Combine node is the only common node that writes a video to ComfyUI's temp folder instead of its output folder, which is what lets comfy-mcp leave nothing behind.
+  - The `SaveImageWebsocket` node that ships with ComfyUI (`custom_nodes/websocket_image_save.py`).
+- [uv](https://docs.astral.sh/uv/) on the machine that runs comfy-mcp. Python 3.12+ is fetched automatically.
 
 ## Install
 
 ```bash
 uv tool install git+https://github.com/mike-nott/comfy-mcp
-comfy-mcp init      # writes ~/.config/comfy-mcp/config.toml — set comfyui_url to your server
-comfy-mcp check     # prints resolved settings and the ComfyUI status
+comfy-mcp init      # writes ~/.config/comfy-mcp/config.toml with one local server to edit
+comfy-mcp check     # lists your servers and whether each one answers
 ```
-
-Or run it ad hoc without installing: `uvx --from git+https://github.com/mike-nott/comfy-mcp comfy-mcp`.
 
 Upgrade with `uv tool upgrade comfy-mcp`. Every release bumps the version, which is what makes that command fetch the new code.
 
-## Configure
+## Configure servers and models
 
-`~/.config/comfy-mcp/config.toml` (or `--config PATH`, or `$COMFY_MCP_CONFIG`). Every key is optional:
+`~/.config/comfy-mcp/config.toml` (or `--config PATH`, or `$COMFY_MCP_CONFIG`). A complete, commented example with every option is in [`config.example.toml`](config.example.toml). The shape:
 
 ```toml
-comfyui_url = "http://127.0.0.1:8188"   # your ComfyUI; env: COMFYUI_URL
-output_dir  = "~/Pictures/ComfyUI"         # env: COMFY_MCP_OUTPUT_DIR
-preview_px  = 512        # long edge of the inline preview
-max_wait    = 120        # seconds a call blocks before handing back a job id
-default_steps = 25
-default_cfg   = 1.0
-max_pixels    = 2097152  # 2 MP canvas cap
-job_ttl       = 1800     # seconds unfetched results stay in memory
-save_policy   = "default"  # "default" | "never" | "always"; env: COMFY_MCP_SAVE_POLICY
-default_image_model = "qwen21"   # used when a call omits `model`
-free_models_after = ["video"]    # unload ComfyUI's models after these job kinds; images stay warm
+default_server = "laptop"                    # every session starts here
+fallback_output_dir = "~/Pictures/ComfyUI"   # see "Where files are saved"
 
-# The full set of keys, including [minimax_h3] video files and [minimax_h3.accel], is in config.example.toml.
-[qwen21]                 # the three files as ComfyUI lists them; defaults are Comfy-Org's INT8 names
-diffusion_model = "qwen_image_2.1_int8_convrot.safetensors"
-text_encoder    = "qwen3vl_8b_int8_convrot.safetensors"
-vae             = "qwen_image_2.1_vae_bf16.safetensors"
+[servers.laptop]                             # a ComfyUI on this machine
+name = "Laptop"
+url = "http://127.0.0.1:8188"
+temp_dir = "~/ComfyUI/temp"                  # local: comfy-mcp deletes its temp files here
+free_after = ["image", "video"]              # unload ComfyUI's models after these jobs
+default_image_model = "minimax_h3_image"
+default_video_model = "minimax_h3"
+[servers.laptop.models.minimax_h3_image]     # empty table = default file names and settings
+[servers.laptop.models.minimax_h3]
+turbo = "fused"                              # this server has a fused turbo checkpoint
+diffusion_model = "your_fused_h3_checkpoint.safetensors"
+sigma_shift_video = 12.0
+final_steps = 4
+sol_attn = false                             # CUDA-only acceleration packs are not installed here
+sage_patch = false
+first_block_cache = false
 
-[http]                   # only for `comfy-mcp --http`
-host  = "127.0.0.1"
-port  = 8765
-token = ""               # required, ≥16 chars; env: COMFY_MCP_HTTP_TOKEN
+[servers.gpu-box]                            # a remote NVIDIA server
+name = "GPU box"
+url = "http://192.0.2.10:8188"               # no temp_dir: temp files are blanked over HTTP
+free_after = ["video"]
+default_image_model = "qwen21"
+[servers.gpu-box.models.qwen21]
+[servers.gpu-box.models.minimax_h3]          # defaults: base models, turbo LoRA drafts, Sage + Sol-Attn + FirstBlockCache
 ```
+
+- A server offers only the models listed under it. Any model key left out of a model's table keeps its default; an unknown key is an error, so typos are caught.
+- `name` is what you say to switch ("use the GPU box"); the table name (`gpu-box`) works too. Matching ignores case, spaces and punctuation.
+- Configs from 0.2.x (a single `comfyui_url` with top-level `[qwen21]` / `[minimax_h3]` tables) still load, as one server called "Default".
+- Environment overrides: `COMFYUI_URL` (the default server's URL), `COMFY_MCP_OUTPUT_DIR`, `COMFY_MCP_SAVE_POLICY`, `COMFY_MCP_MAX_WAIT`, `COMFY_MCP_HTTP_TOKEN`.
 
 ## Add to a host
 
@@ -64,32 +73,51 @@ token = ""               # required, ≥16 chars; env: COMFY_MCP_HTTP_TOKEN
 
 ```bash
 claude mcp add --scope user comfy-mcp -- comfy-mcp
-# or without installing:
-claude mcp add --scope user comfy-mcp -- uvx --from git+https://github.com/mike-nott/comfy-mcp comfy-mcp
 ```
 
-**Codex** — `~/.codex/config.toml`:
+**OMP** (`~/.omp/agent/mcp.json`), and any other stdio host such as Cursor or LM Studio:
+
+```json
+{ "mcpServers": { "comfy-mcp": { "command": "comfy-mcp", "args": [], "timeout": 180000 } } }
+```
+
+**Codex** (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.comfy-mcp]
 command = "comfy-mcp"
 ```
 
-**Any stdio host (OMP, Cursor, LM Studio, …)** — the generic JSON shape:
+**Desktop apps** that support local (stdio) MCP servers, such as the Claude desktop app: add comfy-mcp with the command `comfy-mcp` in the app's MCP settings. Desktop apps have no project folder, so results go to `fallback_output_dir`. For apps that only accept remote MCP servers, use HTTP mode below.
 
-```json
-{ "mcpServers": { "comfy-mcp": { "command": "comfy-mcp", "args": [] } } }
-```
-
-**Streamable HTTP clients (browser chat UIs such as [vllm-chat](https://github.com/mike-nott/vllm-chat))** — run the server once, on the ComfyUI box or your workstation:
+**Streamable HTTP clients** (browser chat UIs such as [vllm-chat](https://github.com/mike-nott/vllm-chat)): run the server once and point the client at `http://<host>:8765/mcp` with `Authorization: Bearer <token>`:
 
 ```bash
 COMFY_MCP_HTTP_TOKEN=$(openssl rand -hex 24) comfy-mcp --http   # or set [http] token in the config
 ```
 
-then point the client at `http://<host>:8765/mcp` with `Authorization: Bearer <token>`. Bind `[http] host = "0.0.0.0"` to serve the LAN.
+Over HTTP each MCP session has its own current server, starting on the default.
 
-**Delivering full-size files to a remote user.** When comfy-mcp runs on a server for a browser chat UI, `output_dir` is on the wrong machine. Set `save_policy = "never"` on that instance: nothing is ever written to disk, whatever `save` the model passes, and each full-size file is returned as a line of its own:
+## Switching servers
+
+| You say | What happens |
+|---|---|
+| "which ComfyUI servers are there?" | `server_status` lists every configured server, whether it answers, which one this session uses and which is the default. |
+| "use the GPU box" | `use_server` checks the server answers, switches this session to it and lists the models it offers. |
+| "use the GPU box" while it is off | Nothing changes: "GPU box (http://…) is not reachable; still using Laptop". |
+| a new session | Starts on `default_server` again. Switches are never remembered. |
+
+A job always finishes on the server it started on, even if the session switches in the meantime; `wait_for_job` and `fetch_result` follow it there. Every result says which server rendered it (`· on Laptop`).
+
+## Where files are saved
+
+Full-size results are saved in the **working folder** of the app that started comfy-mcp, so in Claude Code or OMP they land in the project you are working in. When that folder is your home folder or the disk root, which is what the desktop apps use, or isn't writable, they go to `fallback_output_dir` (`~/Pictures/ComfyUI` by default). Set `output_dir` to send everything to one fixed folder instead. `server_status` shows where the current session saves. File names are `<date>-<time>-<seed>.png` or `.mp4`.
+
+`save=false` on a call returns the full file as base64 in the text instead of writing it. `save_policy` makes either choice permanent for a whole instance: `"always"` writes every result, `"never"` never writes anything and hands out download links instead (below).
+
+### Delivering files to a browser user (HTTP mode)
+
+When comfy-mcp runs on a server for a browser chat UI, the working folder is on the wrong machine. Set `save_policy = "never"` on that instance: nothing is written to disk, and each full-size file comes back as a line of its own:
 
 ```
 download: comfy://result/<handle>.png
@@ -102,87 +130,70 @@ GET http://<host>:8765/dl/<handle>.png
 Authorization: Bearer <token>
 ```
 
-The response streams from memory with the right `Content-Type`, `Content-Disposition: attachment; filename="<timestamp>-<seed>.<ext>"` and `Cache-Control: no-store`. A handle stays fetchable until 60 s after its first complete download (a retry window) or until `job_ttl`, whichever comes first; `HEAD` and aborted transfers do not use it up. Fetching the same job again (`fetch_result` after `wait_for_job`) returns the same handle, or a note that the file was already downloaded, plus the preview. The client should strip `download:` lines before passing tool results to the model. In HTTP mode `save=false` under the default policy also returns handles instead of base64.
+The file streams from memory with the right `Content-Type`, `Content-Disposition: attachment; filename="<date>-<time>-<seed>.<ext>"` and `Cache-Control: no-store`. A handle stays fetchable until 60 s after its first complete download (a retry window) or until `job_ttl`, whichever comes first; `HEAD` and aborted transfers do not use it up. Fetching the same job again returns the same handle, or a note that it was already downloaded, plus the preview. Clients should strip `download:` lines before passing results to the model. In HTTP mode `save=false` also returns handles instead of base64.
 
 ## Models
 
-| Key | Model | Tools | Status |
+| Key | Model | Tools | Notes |
 |---|---|---|---|
-| `qwen21` | Qwen Image 2.1 | `generate_image`, `edit_image` | bundled |
-| `minimax_h3` | MiniMax H3 video (with sound) | `generate_video` | bundled; needs VideoHelperSuite |
-| — | MiniMax Music 3 | `generate_music` | planned |
-| — | Krea2, Ideogram 4, FLUX.2 Klein | `generate_image`, `edit_image` | candidates |
+| `minimax_h3_image` | MiniMax H3 Image | `generate_image`, `edit_image` | 6 steps, tuned for about 2048×2048 of area; edits with up to 4 references (`<Picture 1>`…`<Picture 4>`; more than one is less tested). |
+| `qwen21` | Qwen Image 2.1 | `generate_image`, `edit_image` | 25 steps; up to 4 references (`<image1>`, `<image2>`…). |
+| `minimax_h3` | MiniMax H3 video with sound | `generate_video` | Async. Per-server profile: base models with a turbo LoRA for drafts, or a fused turbo checkpoint; optional CUDA acceleration. Needs VideoHelperSuite. |
 
-Adding a model is a recipe module plus a config section; see [ARCHITECTURE.md](ARCHITECTURE.md).
+Adding a model is one recipe module plus its tables in the config; the tools do not change. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Speed (MiniMax H3)
+## Speed
 
-Video is compute-bound in the sampler, so the levers are the attention kernel, cross-step caching and how much you render. The `[minimax_h3.accel]` config section controls what comfy-mcp adds to the graph, in the order the packs require (Sage → Sol-Attn → fused modulation → chunked feed-forward → Spectrum or FirstBlockCache, with the patched model feeding both scheduler and guider):
+Video is compute-bound in the sampler, so per-server settings decide most of the speed:
 
-- `first_block_cache` (default on, finals only): needs the [FirstBlockCache](https://github.com/duckyshell/ComfyUI-MiniMaxH3-FirstBlockCache) pack; settings default to the 20-step-safe values.
-- `sol_attn` (default on): sparse attention via the [Sol-Attn](https://github.com/Saganaki22/ComfyUI-sol-attn) pack's H3 patch, run in strict mode so a fallback fails loudly instead of silently rendering dense.
-- `sage_patch` (default on): node-scoped SageAttention through KJNodes, applied before Sol-Attn. Leave ComfyUI's global `--use-sage-attention` flag off with H3.
-- `fused_modulation` and `chunk_feed_forward` (default off): kernel-fusion nodes from the Sol-Attn pack; the modulation patch is incompatible with ComfyUI 0.36's H3 block.
-- `spectrum` (default off): step forecasting as an alternative to FirstBlockCache; the two must not be combined.
-- Drafts render at `draft_width`×`draft_height` and are upscaled with a small SPAN model (`upscale_model` in `models/upscale_models`) back to the final canvas; caching is not applied to drafts because turbo schedules have little to reuse.
-- `steps` on `generate_video` overrides the step count; `final_steps` / `draft_steps` set the defaults.
-
-Node class names (`fbc_node`, `sol_node`, …) are overridable, and any option a node does not declare is dropped with a note in the result rather than failing the render. `list_models` reports which acceleration nodes are present.
-
-Measured on a DGX Spark (5 s clip, 1280×704, ComfyUI 0.36, INT8 ConvRot files, seeds varied): plain attention 887 s; FirstBlockCache 683 s; plus Sol-Attn 496 s; plus the Sage patch 479 s. The draft profile with Sol-Attn renders in 197 s.
+- **CUDA servers** with the acceleration node packs: `sage_patch` (node-scoped SageAttention via KJNodes), `sol_attn` (sparse attention via the [Sol-Attn](https://github.com/Saganaki22/ComfyUI-sol-attn) pack, in strict mode so a silent fallback fails loudly) and `first_block_cache` (cross-step caching via [FirstBlockCache](https://github.com/duckyshell/ComfyUI-MiniMaxH3-FirstBlockCache), finals only) are on by default. Drafts use the turbo LoRA at a smaller canvas and are upscaled with a small SPAN model. Measured on a GB10 (5 s clip, 1280×704, 20 steps): 887 s plain, 683 s with the cache, 496 s adding Sol-Attn, 479 s adding Sage; a draft in 197 s.
+- **Apple Silicon:** turn the CUDA-only switches off. An attention/INT8 kernel pack such as ComfyUI-AppleSilicon-Optimized accelerates automatically with no extra nodes. With a fused turbo checkpoint (`turbo = "fused"`, 4 steps, `sigma_shift_video = 12`), a 5 s clip took about 2.5 minutes at 832×480 and about 8.5 minutes at 1280×704 on an M5 Max; an H3 Image still about 6 s warm at 1024×1024.
+- `draft=true` on `generate_video` renders at `draft_width`×`draft_height`; `steps` overrides the server's step count. Node class names (`fbc_node`, `sol_node`, …) are configurable, and an option a node does not declare is dropped with a note rather than failing the render.
 
 ## Host timeouts
 
-An image render takes 20–60 s, longer when the GPU is shared. Video is much slower (on a DGX Spark sharing memory with a 27B LLM, a 5 s MiniMax H3 clip takes about 3.3 minutes as a draft and 8 minutes at the final 20 steps with the default acceleration, against 6 and 15 minutes without it) which is why `generate_video` never blocks: it returns a `job_id` and `wait_for_job` does the waiting in chunks of whatever your host allows. For images, every MCP host applies its own timeout to a tool call, and if that is shorter than the render the host reports an unknown outcome even though the job completes and the file is saved. Two ways to avoid it:
-
-- **Raise the host's timeout** so calls finish inline. OMP: add `"timeout": 180000` (milliseconds) to the server entry in `mcp.json`. Claude Code and Codex have their own settings for MCP tool timeouts; see their documentation.
-- **Or lower comfy-mcp's wait** below the host's timeout, per host, with `COMFY_MCP_MAX_WAIT` in the server entry's `env`. The call then returns a `job_id` in time and the model finishes with `wait_for_job`.
-
-Either way nothing is lost: a job that was already delivered to a caller that gave up can be fetched again with `fetch_result`, and `server_status` lists active jobs.
+Images block until done; video never blocks: `generate_video` returns a `job_id` and `wait_for_job` waits in chunks your host allows. Every MCP host also applies its own timeout to a tool call; if it is shorter than a render the host reports an unknown outcome even though the job completes and the file is saved. Either raise the host's timeout (OMP: `"timeout": 180000` in the server entry) or set `COMFY_MCP_MAX_WAIT` below it in the entry's `env`, so the call returns a `job_id` in time. Nothing is lost either way: `fetch_result` returns an already-delivered job again, and `server_status` lists active jobs.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `generate_image(prompt, model?, negative?, width?, height?, aspect?, seed?, steps?, cfg?, count?, save?)` | Text to image. `model` defaults to the configured default (`qwen21`). `aspect` presets: `square`, `landscape`, `portrait`, `wide`, `tall`. |
-| `edit_image(instruction, images[], model?, negative?, width?, height?, seed?, steps?, cfg?, count?, save?)` | Edit one image or compose from 2–4. `images` are local paths or base64. First image = base and canvas. |
-| `generate_video(prompt, model?, mode?, images[]?, audio?, seconds?, orientation?, draft?, seed?, steps?, save?, wait?)` | 5–15 s clip with sound. `mode`: `t2v`, `i2v` (first frame, optional last), `r2v` (1–3 references), `refav` (references + audio). Async: returns a `job_id`; finish with `wait_for_job(job_id, timeout=600)`. `draft=true` is an 8-step turbo preview rendered at a smaller canvas and upscaled to full size. `steps` overrides the step count. |
-| `server_status()` | Version, GPU memory, queue counts, whether a foreign job is running, our active jobs. |
-| `list_models()` | The `model` keys this server can drive, each with its configured files and readiness (what's missing), plus everything ComfyUI has installed. |
-| `job_status(job_id)`, `wait_for_job(job_id, timeout?)`, `fetch_result(job_id)`, `cancel_job(job_id)` | Used when a call outlasts `max_wait` and returns a job id instead of images. |
+| `generate_image(prompt, model?, negative?, width?, height?, aspect?, seed?, steps?, cfg?, count?, save?)` | Text to image on the current server. `aspect`: `square`, `landscape`, `portrait`, `wide`, `tall`. `steps`/`cfg` default to the model's settings. |
+| `edit_image(instruction, images[], model?, negative?, width?, height?, seed?, steps?, cfg?, count?, save?)` | Edit one picture or compose from up to four. `images` are local paths or base64; the first is the picture being edited and sets the canvas. |
+| `generate_video(prompt, model?, mode?, images[]?, audio?, seconds?, orientation?, draft?, seed?, steps?, save?, wait?)` | 5–15 s clip with sound. `mode`: `t2v`, `i2v` (first frame, optional last), `r2v` (1–3 references), `refav` (references + audio). Returns a `job_id`; finish with `wait_for_job(job_id, timeout=600)`. |
+| `use_server(server)` | Switch this session to another configured server, if it answers. |
+| `server_status()` | Every server (reachable, current, default, version, models), the current server's queue and memory, our active jobs, and the save folder. |
+| `list_models()` | The current server's models with readiness and anything missing, plus every file its ComfyUI lists. |
+| `job_status(job_id)`, `wait_for_job(job_id, timeout?)`, `fetch_result(job_id)`, `cancel_job(job_id)` | For jobs that outlast `max_wait`, and for all video. |
 
-Every result carries a text part (saved paths, seed, size, timing) so text-only clients work, followed by a JPEG preview (each image, or the first frame of a video) for clients that render images. Pass `save=false` to get the full file as base64 in the text and write nothing.
-
-The `image_prompt_guidance` and `video_prompt_guidance` prompts (optionally per `model`) and the `comfyui://models` resource are also exposed.
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for how a call flows through ComfyUI.
+Every result has a text part (saved paths or download handles, seed, size, timing, server) so text-only clients work, followed by a JPEG preview of each image or of the video's first frame. The `image_prompt_guidance` and `video_prompt_guidance` prompts (optionally per `model`) and the `comfyui://models` resource are also exposed.
 
 ## Privacy notes
 
 What this server does:
 
-- Output images travel over the websocket (`SaveImageWebsocket`); no `SaveImage`, nothing in ComfyUI's `output/`.
-- After a video job (configurable with `free_models_after`) the server asks ComfyUI to unload its models, so the multi-GB video encoder and model do not stay resident on a box shared with other services. Image models stay warm for fast iteration.
-- Video is written by VideoHelperSuite to ComfyUI's `temp/` folder (never `output/`), fetched once, then every file it left (the MP4, the video-only intermediate and the first-frame PNG) is overwritten with a 1×1 blank. The first-frame preview comes over the websocket like an image. Video metadata embedding is off, so the prompt is not stored in the file.
-- Reference images are uploaded with `type=temp` under random names and referenced as `name [temp]`. Nothing goes to `input/`. As soon as the job finishes, each temp file is overwritten with a 1×1 blank PNG (ComfyUI has no delete endpoint); the empty files vanish when ComfyUI restarts.
-- With `save_policy = "never"`, full-size results are never written to disk on the machine running comfy-mcp: they are held in memory and handed out once as authenticated download handles (see *Delivering full-size files to a remote user*), then dropped.
-- `POST /history {"delete": [prompt_id]}` runs as soon as the prompt finishes, success or failure.
-- No log file, no cache, no persisted job list. `--debug` prints terse diagnostics to stderr only.
+- Output images travel over the websocket (`SaveImageWebsocket`): no `SaveImage`, nothing in ComfyUI's `output/`.
+- Video is written by VideoHelperSuite to ComfyUI's `temp/` folder (never `output/`), fetched once, then removed. Reference images and audio are uploaded to `temp/` under random names (never `input/`) and removed when the job ends, success or failure. On a server with `temp_dir` set (ComfyUI on the same machine) "removed" means deleted, including every file VideoHelperSuite left, and comfy-mcp only ever deletes inside that folder. On a remote server ComfyUI offers no delete call, so each file is overwritten with a 1×1 blank; the blanks vanish when ComfyUI restarts.
+- Video files carry no embedded prompt metadata.
+- `POST /history {"delete": [prompt_id]}` runs as soon as each prompt finishes.
+- With `free_after`, ComfyUI unloads its models after the listed job kinds, so a co-resident LLM gets its memory back.
+- With `save_policy = "never"`, full-size results never touch disk on the machine running comfy-mcp: they are held in memory and handed out once through authenticated download links, then dropped.
+- No log file, no cache, no persisted job list or server choice. `--debug` prints terse diagnostics to stderr only.
 
-What it cannot control: ComfyUI's own console log records that a prompt ran and how long it took (not its text). Live sampler previews are sent to this client only and discarded.
+What it cannot control: ComfyUI's own console log records that a prompt ran and how long it took (not its text), and live sampler previews are sent to this client only and discarded.
 
 ## Development
 
 ```bash
 uv sync
 uv run pytest                                  # unit tests, no ComfyUI needed
-COMFY_MCP_LIVE=1 uv run pytest tests/test_live.py -s   # real renders against your ComfyUI
-uv run mcp dev src/comfy_mcp/dev.py          # MCP Inspector
+COMFY_MCP_LIVE=1 uv run pytest tests/test_live.py -s   # real renders on your default server
+uv run mcp dev src/comfy_mcp/dev.py            # MCP Inspector
 ```
 
 ## Roadmap
 
-Next: MiniMax Music 3 (`generate_music`) through the same job tools, then named multiple ComfyUI servers with a `server` key per model. Further image models arrive as new `model` keys on the existing tools rather than new tools.
+MiniMax Music 3 (`generate_music`) through the same job tools; further image, video and audio models as new recipes on the existing tools.
 
 ## License
 

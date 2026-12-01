@@ -17,7 +17,10 @@ from contextlib import asynccontextmanager
 import pytest
 from PIL import Image
 
-pytestmark = pytest.mark.skipif(not os.environ.get("COMFY_MCP_LIVE"), reason="set COMFY_MCP_LIVE=1 to run against a real ComfyUI")
+pytestmark = pytest.mark.skipif(
+    not os.environ.get("COMFY_MCP_LIVE_CUDA"),
+    reason="set COMFY_MCP_LIVE_CUDA=1 (and COMFYUI_URL) to run the Qwen + accelerated-H3 suite against a CUDA ComfyUI",
+)
 
 
 @asynccontextmanager

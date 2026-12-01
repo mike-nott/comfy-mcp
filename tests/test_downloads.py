@@ -5,7 +5,6 @@ import httpx
 import pytest
 from PIL import Image
 
-from comfy_mcp import comfy as comfy_mod
 from comfy_mcp.config import Settings
 from comfy_mcp.downloads import DownloadStore
 from comfy_mcp.http import build_app
@@ -39,30 +38,9 @@ def test_store_lifecycle(monkeypatch):
     assert store.get(expired) is None and store.status(expired) == "expired"
 
 
-@pytest.fixture
-def fake_comfy(monkeypatch):
-    """Stand-in ComfyUI: every loader lists the configured files, every node exists, renders return fixed bytes."""
-    s = Settings()
-    names = {s.qwen21.diffusion_model, s.qwen21.text_encoder, s.qwen21.vae, *vars(s.minimax_h3).values()}
-
-    async def loader_choices(self, node, field):
-        return sorted(names)
-
-    async def object_info(self, node):
-        return {"input": {"required": {}}}
-
-    async def run(self, graph, *, save_node, expected, on_progress=None, on_submitted=None, history_node=None):
-        if history_node:
-            return comfy_mod.RunResult(images=[_png(32, 18)], files=[("mcp-x_00001-audio.mp4", b"\x00\x00\x00\x18ftypmp42" + b"v" * 1000)])
-        return [_png(colour=(i * 40, 90, 160)) for i in range(expected)]
-
-    monkeypatch.setattr(comfy_mod.ComfyClient, "loader_choices", loader_choices)
-    monkeypatch.setattr(comfy_mod.ComfyClient, "object_info", object_info)
-    monkeypatch.setattr(comfy_mod.ComfyClient, "run", run)
-
-
 def _server(tmp_path, policy="never", http_mode=True):
     s = Settings(output_dir=tmp_path / "out", save_policy=policy, http_mode=http_mode, max_wait=30)
+    s.server().default_image_model = "qwen21"
     s.http.token = TOKEN
     return s, build_server(s)
 

@@ -19,7 +19,7 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="write a commented example config file")
     init.add_argument("--path", help=f"where to write it (default {DEFAULT_PATH})")
     init.add_argument("--force", action="store_true", help="overwrite an existing file")
-    sub.add_parser("check", help="print the resolved settings and ComfyUI status, then exit")
+    sub.add_parser("check", help="list the configured servers and whether each is reachable, then exit")
     return parser
 
 
@@ -44,25 +44,29 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         import asyncio
-        import json
 
-        from .comfy import ComfyClient, ComfyError
+        from .comfy import ComfyClient
+        from .images import resolve_output_dir
 
         print(f"config: {settings.source or '(defaults)'}")
-        print(f"comfyui_url: {settings.comfyui_url}")
-        print(f"output_dir: {settings.output_dir}")
-        q = settings.qwen21
-        print(f"qwen21: {q.diffusion_model} / {q.text_encoder} / {q.vae}")
+        print(f"save folder (from here): {resolve_output_dir(settings.output_dir, settings.fallback_output_dir)}")
+
         async def probe() -> int:
-            client = ComfyClient(settings.comfyui_url, debug=args.debug)
-            try:
-                print(json.dumps(await client.status(), indent=2))
-                return 0
-            except ComfyError as error:
-                print(error, file=sys.stderr)
-                return 2
-            finally:
-                await client.aclose()
+            reachable_default = False
+            for cfg in settings.servers.values():
+                client = ComfyClient(cfg.url, debug=args.debug, local_temp_dir=cfg.temp_dir)
+                try:
+                    stats = await client.probe()
+                finally:
+                    await client.aclose()
+                default = " (default)" if cfg.id == settings.default_server else ""
+                state = f"up, ComfyUI {stats.get('system', {}).get('comfyui_version')}" if stats else "not reachable"
+                where = f"local, temp {cfg.temp_dir}" if cfg.local else "remote"
+                print(f"- {cfg.name} [{cfg.id}]{default}: {cfg.url} ({where}) - {state}")
+                print(f"    models: {', '.join(cfg.models)}; image default {cfg.default_image_model}, video default {cfg.default_video_model}")
+                if cfg.id == settings.default_server:
+                    reachable_default = stats is not None
+            return 0 if reachable_default else 2
 
         return asyncio.run(probe())
 

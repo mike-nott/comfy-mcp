@@ -24,6 +24,8 @@ class Job:
     progress: tuple[int, int] | None = None
     message: str = "submitting"
     media: str = "image"  # image | video
+    server_id: str = ""
+    server_name: str = ""
     results: list[bytes] | None = None  # PNGs (images) or None once a video's bytes were dropped
     files: list[tuple[str, bytes]] | None = None  # (server filename, bytes) for video/audio outputs
     poster: bytes | None = None  # first-frame PNG for video
@@ -45,6 +47,7 @@ class Job:
             "job_id": self.id,
             "kind": self.kind,
             "media": self.media,
+            "server": self.server_name,
             "state": self.state,
             "message": self.message,
             "elapsed_s": round(self.elapsed, 1),
@@ -68,9 +71,11 @@ class JobRegistry:
         self.ttl = ttl
         self._jobs: dict[str, Job] = {}
 
-    def create(self, kind: str, params: dict[str, Any], runner: Callable[[Job], Awaitable[Any]], media: str = "image") -> Job:
+    def create(
+        self, kind: str, params: dict[str, Any], runner: Callable[[Job], Awaitable[Any]], media: str = "image", server_id: str = "", server_name: str = ""
+    ) -> Job:
         self.sweep()
-        job = Job(id=secrets.token_hex(6), kind=kind, params=params, media=media)
+        job = Job(id=secrets.token_hex(6), kind=kind, params=params, media=media, server_id=server_id, server_name=server_name)
         job.task = asyncio.create_task(self._run(job, runner))
         self._jobs[job.id] = job
         return job
@@ -140,5 +145,5 @@ class JobRegistry:
         return [job for job in self._jobs.values() if job.state in ("queued", "running")]
 
     def active_except(self, job: Job) -> list[Job]:
-        """Other jobs of ours still queued or running (used to avoid unloading models under them)."""
-        return [other for other in self.active() if other.id != job.id]
+        """Other jobs of ours on the same server still queued or running (avoid unloading models under them)."""
+        return [other for other in self.active() if other.id != job.id and other.server_id == job.server_id]

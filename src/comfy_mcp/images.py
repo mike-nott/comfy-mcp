@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import io
 import re
 from datetime import datetime
@@ -98,6 +99,20 @@ def load_audio_input(item: str) -> tuple[bytes, str]:
     if len(raw) > MAX_INPUT_BYTES:
         raise ValueError("Audio clip exceeds 64 MB")
     return raw, suffix
+
+
+def resolve_output_dir(explicit: Path | None, fallback: Path, cwd: Path | None = None) -> Path:
+    """Where results are saved: an explicit override, else the working folder of the app that started
+    comfy-mcp, unless that is the home folder, the disk root or not writable (desktop apps) -> fallback."""
+    if explicit:
+        return Path(explicit).expanduser()
+    try:
+        cwd = (cwd or Path.cwd()).resolve()
+    except OSError:
+        return Path(fallback).expanduser()
+    if cwd in (Path.home().resolve(), Path("/")) or not os.access(cwd, os.W_OK):
+        return Path(fallback).expanduser()
+    return cwd
 
 
 def output_name(seed: int, index: int, count: int, when: datetime | None = None, ext: str = ".png") -> str:

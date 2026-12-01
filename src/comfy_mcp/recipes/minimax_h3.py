@@ -2,7 +2,9 @@
 
 Based on Comfy-Org's MiniMax H3 workflow templates. Output goes through
 VideoHelperSuite's `VHS_VideoCombine` with save_output=false (ComfyUI temp folder,
-fetched then blanked by the client) plus a first-frame poster over the websocket.
+fetched, then deleted or blanked by the client) plus a first-frame poster over the websocket.
+Each server supplies its own `Options` profile (turbo LoRA or fused checkpoint, sigma shift,
+acceleration, draft canvas).
 """
 
 from __future__ import annotations
@@ -14,6 +16,8 @@ from typing import Protocol
 
 KEY = "minimax_h3"
 NAME = "MiniMax H3"
+MEDIA = "video"
+TURBO_MODES = ("lora", "fused", "none")
 MODES = ("t2v", "i2v", "r2v", "refav")
 MAX_REFERENCES = 3
 FPS = 24
@@ -26,6 +30,80 @@ REQUIRED_NODES = ("MiniMaxH3ImageToVideo", "MiniMaxH3ReferenceToVideo", "VHS_Vid
 SAGE_KJ_NODE, SAGE_H3_NODE, SOL_NODE, FUSED_NODE, CHUNK_NODE, SPECTRUM_NODE, FBC_NODE = "22", "23", "24", "26", "27", "28", "25"
 PATCH_NODES = (SAGE_KJ_NODE, SAGE_H3_NODE, SOL_NODE, FUSED_NODE, CHUNK_NODE, SPECTRUM_NODE, FBC_NODE)
 UPSCALE_LOADER, UPSCALE_NODE, RESCALE_NODE = "50", "51", "52"
+SIGMA_NODE = "29"
+
+
+@dataclass
+class Options:
+    """Per-server settings for MiniMax H3 video: model files, turbo style, sigma shift, acceleration
+    and the draft profile. Defaults are the CUDA profile (base INT8 models, turbo LoRA for drafts,
+    Sage + Sol-Attn + FirstBlockCache, SPAN-upscaled drafts). A server without the CUDA packs sets the
+    acceleration flags off; a fused turbo checkpoint sets turbo = "fused".
+
+    Chain order (mandatory): loader -> [turbo LoRA] -> [sigma shift] -> [Sage KJ -> Sage H3] -> [Sol-Attn]
+    -> [Fused modulation] -> [Chunked feed-forward] -> [Spectrum | FirstBlockCache] -> scheduler + guider.
+    """
+
+    # Files as ComfyUI's loaders list them.
+    diffusion_model: str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+    reference_model: str = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+    text_encoder: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+    video_vae: str = "minimax_h3_video_vae_fp16.safetensors"
+    audio_vae: str = "minimax_h3_audio_vae_fp32.safetensors"
+    turbo_lora: str = "minimax_h3_turbo_v4_step600_ema.safetensors"
+    # "lora": drafts add the turbo LoRA + turbo sampler (t2v/i2v only); "fused": the diffusion model
+    # already has turbo baked in (no LoRA nodes; draft = smaller canvas); "none": base model only.
+    turbo: str = "lora"
+    # MiniMaxH3SigmaShift (0 = node not used).
+    sigma_shift_video: float = 0.0
+    sigma_shift_audio: float = 0.0
+    # Cross-step caching (finals only). 20-step-safe values: threshold 0.08, dense first ~3 and last ~2 steps.
+    first_block_cache: bool = True
+    fbc_node: str = "ApplyMiniMaxH3FirstBlockCache"
+    fbc_mode: str = "Custom — manual values"
+    fbc_threshold: float = 0.08
+    fbc_start_percent: float = 0.15
+    fbc_end_percent: float = 0.9
+    fbc_max_consecutive_hits: int = 2
+    fbc_temporal_guard: bool = False
+    # Sparse attention (sol-attn pack, H3-specific patch). strict=True makes a fallback fail loudly.
+    sol_attn: bool = True
+    sol_node: str = "MiniMaxH3MemoryEfficientSolAttentionPatch"
+    sol_tau: float = 1.3
+    sol_min_tokens: int = 4096
+    sol_strict: bool = True
+    sol_thresh_type: str = "diag"
+    sol_int8_qk: bool = True
+    sol_int8_pv: bool = False
+    sol_sink_conditioning: str = "exact_kv_and_rows"
+    sol_dense_blocks: str = ""
+    # Kernel fusion from the sol-attn pack (independent of sparse attention).
+    fused_modulation: bool = False
+    fused_modulation_node: str = "MiniMaxH3FusedModulation"
+    chunk_feed_forward: bool = False
+    chunk_ff_node: str = "MiniMaxH3ChunkFeedForward"
+    chunk_ff_chunks: int = 2
+    chunk_ff_min_tokens: int = 8192
+    # Node-scoped SageAttention (KJNodes); must precede Sol-Attn. Empty kj node name skips that node.
+    sage_patch: bool = True
+    sage_kj_node: str = "PathchSageAttentionKJ"
+    sage_kj_mode: str = "auto"
+    sage_h3_node: str = "MiniMaxH3MemoryEfficientSageAttentionPatch"
+    # Spectrum step forecasting (alternative to FirstBlockCache; never both).
+    spectrum: bool = False
+    spectrum_node: str = "SpectrumApplyMiniMaxH3"
+    spectrum_blend_weight: float = 0.5
+    spectrum_degree: int = 1
+    spectrum_warmup_steps: int = 1
+    spectrum_tail_actual_steps: int = 1
+    spectrum_max_history: int = 8
+    # Draft profile: render small, optionally upscale with a SPAN model, rescale to the final canvas.
+    draft_width: int = 960
+    draft_height: int = 544
+    draft_upscale: bool = True
+    upscale_model: str = "2xNomosUni_span_multijpg.safetensors"
+    final_steps: int = 20
+    draft_steps: int = 8
 
 
 class Accel(Protocol):
@@ -76,6 +154,10 @@ def required_nodes(accel: Accel | None, draft: bool) -> tuple[str, ...]:
     """Base nodes plus whichever acceleration nodes the settings enable for this kind of render."""
     names = list(REQUIRED_NODES)
     if accel:
+        if draft and getattr(accel, "turbo", "lora") == "lora":
+            names += ["MiniMaxH3TurboLoRA", "MiniMaxH3TurboSampler"]
+        if getattr(accel, "sigma_shift_video", 0.0) > 0:
+            names.append("MiniMaxH3SigmaShift")
         if accel.sage_patch:
             names += [n for n in (accel.sage_kj_node, accel.sage_h3_node) if n]
         if accel.sol_attn:
@@ -94,10 +176,29 @@ def required_nodes(accel: Accel | None, draft: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def all_required_nodes(opts: Accel) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(required_nodes(opts, draft=False) + required_nodes(opts, draft=True)))
+
+
+def required_files(opts: Options) -> dict[tuple[str, str], list[str]]:
+    files: dict[tuple[str, str], list[str]] = {
+        ("UNETLoader", "unet_name"): list(dict.fromkeys([opts.diffusion_model, opts.reference_model])),
+        ("CLIPLoader", "clip_name"): [opts.text_encoder],
+        ("VAELoader", "vae_name"): [opts.video_vae, opts.audio_vae],
+    }
+    if opts.turbo == "lora":
+        files[("LoraLoader", "lora_name")] = [opts.turbo_lora]
+    if opts.draft_upscale:
+        files[("UpscaleModelLoader", "model_name")] = [opts.upscale_model]
+    return files
+
+
 def accel_summary(accel: Accel | None, draft: bool) -> list[str]:
     if not accel:
         return []
     parts = []
+    if getattr(accel, "turbo", "lora") == "fused":
+        parts.append("fused turbo")
     if accel.sage_patch:
         parts.append("sage")
     if accel.sol_attn:
@@ -153,6 +254,15 @@ def seconds_for(frame_count: int) -> float:
     return round(frame_count / FPS, 2)
 
 
+def output_canvas(opts: Accel | None, orientation: str, draft: bool) -> tuple[int, int]:
+    """Size of the delivered video: the full canvas, except a draft that is not upscaled stays at the
+    draft canvas."""
+    width, height = canvas(orientation)
+    if draft and opts is not None and not opts.draft_upscale:
+        return (opts.draft_width, opts.draft_height) if orientation == "landscape" else (opts.draft_height, opts.draft_width)
+    return width, height
+
+
 def canvas(orientation: str) -> tuple[int, int]:
     if orientation == "landscape":
         return 1280, 704
@@ -181,10 +291,13 @@ def graph(
     cache on finals only) and the patched model feeds BOTH the scheduler and the guider. Drafts render
     at the accel draft canvas and are upscaled with a SPAN model then rescaled to the final canvas.
     """
+    turbo = getattr(files, "turbo", "lora")
+    if turbo not in TURBO_MODES:
+        raise ValueError(f"turbo must be one of {', '.join(TURBO_MODES)}")
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
-    if draft and mode not in ("t2v", "i2v"):
-        raise ValueError("draft (turbo) rendering supports t2v and i2v only")
+    if draft and turbo == "lora" and mode not in ("t2v", "i2v"):
+        raise ValueError("draft (turbo LoRA) rendering supports t2v and i2v only")
     if mode == "t2v" and images:
         raise ValueError("t2v takes no images; use i2v for a starting frame or r2v for references")
     if mode == "i2v" and not 1 <= len(images) <= 2:
@@ -221,7 +334,7 @@ def graph(
             "SamplerCustomAdvanced",
             noise=["7", 0],
             guider=["8", 0],
-            sampler=["21" if draft else "9", 0],
+            sampler=["21" if draft and turbo == "lora" else "9", 0],
             sigmas=["10", 0],
             latent_image=["6", 1],
         ),
@@ -247,10 +360,14 @@ def graph(
     }
     # ---- model patch chain: loader -> [turbo LoRA] -> [Sage KJ -> Sage H3] -> [Sol-Attn] -> [FirstBlockCache]
     model_ref = ["1", 0]
-    if draft:
+    if draft and turbo == "lora":
         g["20"] = node("MiniMaxH3TurboLoRA", model=model_ref, lora_name=files.turbo_lora, strength=1.0, low_vram=False)
         g["21"] = node("MiniMaxH3TurboSampler")
         model_ref = ["20", 0]
+    shift_video = getattr(files, "sigma_shift_video", 0.0)
+    if shift_video > 0:
+        g[SIGMA_NODE] = node("MiniMaxH3SigmaShift", model=model_ref, shift_video=shift_video, shift_audio=getattr(files, "sigma_shift_audio", 0.0) or 3.0)
+        model_ref = [SIGMA_NODE, 0]
     if accel and accel.spectrum and accel.first_block_cache and not draft:
         raise ValueError("spectrum and first_block_cache must not both be enabled (they conflict on the same model)")
     if accel and accel.sage_patch:

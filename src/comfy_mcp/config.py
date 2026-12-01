@@ -1,94 +1,59 @@
 """Settings: defaults < TOML file < environment variables.
 
-Nothing here is ever written except by the explicit `init` command.
+A config names one or more ComfyUI servers. Each server owns its URL, its cleanup mode, which jobs
+unload models afterwards, its default models, and per-model settings (`[servers.<id>.models.<key>]`,
+loaded into that recipe's `Options` dataclass). Sessions start on `default_server`.
+
+The single-server format of 0.2.x (`comfyui_url` plus top-level `[qwen21]` / `[minimax_h3]`) still
+loads, as one server called "default". Nothing here is ever written except by the explicit `init` command.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Any
+
+from .recipes import MODELS
 
 DEFAULT_PATH = Path("~/.config/comfy-mcp/config.toml").expanduser()
 ENV_CONFIG = "COMFY_MCP_CONFIG"
+FALLBACK_OUTPUT_DIR = Path("~/Pictures/ComfyUI")
 
 EXAMPLE = """\
-# comfy-mcp configuration. Every key is optional; these are the defaults.
+# comfy-mcp configuration. See config.example.toml in the repository for every option.
 
-# ComfyUI HTTP endpoint. Env override: COMFYUI_URL
-comfyui_url = "http://127.0.0.1:8188"
+# Server each session starts on. Switch during a session with the use_server tool.
+default_server = "local"
 
-# Where full-resolution results are written on this machine. Env override: COMFY_MCP_OUTPUT_DIR
-output_dir = "~/Pictures/ComfyUI"
+# Results are saved in the working folder of the app that started comfy-mcp (Claude Code, OMP...).
+# When that is your home folder or the disk root (desktop apps), they go here instead.
+fallback_output_dir = "~/Pictures/ComfyUI"
 
-# Long edge of the inline JPEG preview returned to the calling model.
-preview_px = 512
-
-# Seconds a generate/edit call blocks before returning a job id for polling. Keep this below your
-# host's MCP tool-call timeout (see README "Host timeouts"). Env override: COMFY_MCP_MAX_WAIT
-max_wait = 120
-
-# Sampling defaults for Qwen Image 2.1.
-default_steps = 25
-default_cfg = 1.0
-
-# Largest canvas accepted (width x height). 2_097_152 = 2 MP.
-max_pixels = 2097152
-
-# Seconds finished-but-unfetched results stay in memory.
-job_ttl = 1800
-
-# Where full-size results go. "default": honour each call's save flag (save=true writes to output_dir).
-# "never": never write to disk; results are handed out as one-shot download handles (HTTP mode, GET /dl/).
-# "always": always write to output_dir. Env override: COMFY_MCP_SAVE_POLICY
-save_policy = "default"
-
-# Image model used when a call does not pass `model`. Currently only "qwen21" is implemented.
-default_image_model = "qwen21"
-
-# Video model used when generate_video does not pass `model`, and the longest clip accepted (H3 max 15 s).
+[servers.local]
+name = "Local"
+url = "http://127.0.0.1:8188"
+# ComfyUI's temp folder on this machine: comfy-mcp deletes the files it caused there after each job.
+# Leave unset for a remote server (files are blanked over HTTP instead).
+temp_dir = "~/ComfyUI/temp"
+free_after = ["image", "video"]
+default_image_model = "minimax_h3_image"
 default_video_model = "minimax_h3"
-max_video_seconds = 15
 
-# After which kinds of job ComfyUI should unload its models (POST /free). Video models are large and
-# would otherwise stay resident; images stay warm for fast iteration. Options: "video", "image".
-free_models_after = ["video"]
+[servers.local.models.minimax_h3_image]
+[servers.local.models.minimax_h3]
 
-# Qwen Image 2.1 files as ComfyUI lists them (see `comfy-mcp check` or the list_models tool).
-# Defaults are Comfy-Org's INT8 repackaged names; change them if you use another precision or renamed files.
-[qwen21]
-diffusion_model = "qwen_image_2.1_int8_convrot.safetensors"
-text_encoder = "qwen3vl_8b_int8_convrot.safetensors"
-vae = "qwen_image_2.1_vae_bf16.safetensors"
-
-# MiniMax H3 video files as ComfyUI lists them. Video also needs the ComfyUI-VideoHelperSuite node pack.
-[minimax_h3]
-diffusion_model = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-reference_model = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-video_vae = "minimax_h3_video_vae_fp16.safetensors"
-audio_vae = "minimax_h3_audio_vae_fp32.safetensors"
-turbo_lora = "minimax_h3_turbo_v4_step600_ema.safetensors"
-
-# Acceleration for MiniMax H3 (see README "Speed"). Cache on finals only; drafts render small and upscale.
-[minimax_h3.accel]
-first_block_cache = true            # finals only; needs ComfyUI-MiniMaxH3-FirstBlockCache
-fbc_threshold = 0.08
-fbc_start_percent = 0.15
-fbc_end_percent = 0.9
-fbc_max_consecutive_hits = 2
-sol_attn = true                     # needs ComfyUI-sol-attn; strict mode fails loudly on fallback
-fused_modulation = false            # sol-attn pack kernel fusion; its modulation patch breaks on ComfyUI 0.36
-chunk_feed_forward = false
-sage_patch = true                   # KJNodes node-scoped Sage, applied before Sol-Attn
-spectrum = false                    # alternative to first_block_cache, never both
-draft_width = 960
-draft_height = 544
-draft_upscale = true
-upscale_model = "2xNomosUni_span_multijpg.safetensors"
-final_steps = 20
-draft_steps = 8
+# A remote server:
+# [servers.gpu-box]
+# name = "GPU box"
+# url = "http://192.0.2.10:8188"
+# free_after = ["video"]
+# default_image_model = "qwen21"
+# [servers.gpu-box.models.qwen21]
+# [servers.gpu-box.models.minimax_h3]
 
 # Streamable HTTP mode (`comfy-mcp --http`). Token is required. Env override: COMFY_MCP_HTTP_TOKEN
 [http]
@@ -106,117 +71,89 @@ class HttpSettings:
 
 
 @dataclass
-class Qwen21Files:
-    diffusion_model: str = "qwen_image_2.1_int8_convrot.safetensors"
-    text_encoder: str = "qwen3vl_8b_int8_convrot.safetensors"
-    vae: str = "qwen_image_2.1_vae_bf16.safetensors"
+class ServerConfig:
+    id: str
+    name: str
+    url: str
+    temp_dir: Path | None = None  # set => ComfyUI runs on this machine; temp files are deleted, not blanked
+    free_after: tuple[str, ...] = ("video",)
+    default_image_model: str | None = None
+    default_video_model: str | None = None
+    models: dict[str, Any] = field(default_factory=dict)  # model key -> recipe Options
 
+    def __post_init__(self) -> None:
+        self.url = self.url.rstrip("/")
+        if self.temp_dir is not None:
+            self.temp_dir = Path(self.temp_dir).expanduser()
+        for media in ("image", "video"):
+            attr = f"default_{media}_model"
+            if getattr(self, attr) is None:
+                setattr(self, attr, next((k for k in self.models if MODELS[k].MEDIA == media), None))
 
-@dataclass
-class MinimaxH3Files:
-    diffusion_model: str = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
-    reference_model: str = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-    text_encoder: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-    video_vae: str = "minimax_h3_video_vae_fp16.safetensors"
-    audio_vae: str = "minimax_h3_audio_vae_fp32.safetensors"
-    turbo_lora: str = "minimax_h3_turbo_v4_step600_ema.safetensors"
+    @property
+    def local(self) -> bool:
+        return self.temp_dir is not None
 
-
-@dataclass
-class MinimaxH3Accel:
-    """Acceleration options for MiniMax H3, matching the FirstBlockCache, sol-attn and KJNodes packs.
-
-    Chain order (mandatory): loader -> [turbo LoRA] -> [Sage KJ -> Sage H3] -> [Sol-Attn H3 patch]
-    -> [Fused modulation] -> [Chunked feed-forward] -> [Spectrum | FirstBlockCache] -> scheduler + guider.
-    """
-
-    # Cross-step caching (finals only). 20-step-safe values: threshold 0.08, dense first ~3 and last ~2 steps.
-    first_block_cache: bool = True
-    fbc_node: str = "ApplyMiniMaxH3FirstBlockCache"
-    fbc_mode: str = "Custom — manual values"
-    fbc_threshold: float = 0.08
-    fbc_start_percent: float = 0.15
-    fbc_end_percent: float = 0.9
-    fbc_max_consecutive_hits: int = 2
-    fbc_temporal_guard: bool = False
-    # Sparse attention (sol-attn pack, H3-specific patch). strict=True makes a fallback fail loudly.
-    sol_attn: bool = True
-    sol_node: str = "MiniMaxH3MemoryEfficientSolAttentionPatch"
-    sol_tau: float = 1.3
-    sol_min_tokens: int = 4096
-    sol_strict: bool = True
-    sol_thresh_type: str = "diag"
-    sol_int8_qk: bool = True
-    sol_int8_pv: bool = False
-    sol_sink_conditioning: str = "exact_kv_and_rows"
-    sol_dense_blocks: str = ""
-    # Kernel fusion from the sol-attn pack (independent of sparse attention).
-    fused_modulation: bool = False
-    fused_modulation_node: str = "MiniMaxH3FusedModulation"
-    chunk_feed_forward: bool = False
-    chunk_ff_node: str = "MiniMaxH3ChunkFeedForward"
-    chunk_ff_chunks: int = 2
-    chunk_ff_min_tokens: int = 8192
-    # Node-scoped SageAttention (KJNodes). A/B only; must precede Sol-Attn. Empty kj node name skips that node.
-    sage_patch: bool = True
-    sage_kj_node: str = "PathchSageAttentionKJ"
-    sage_kj_mode: str = "auto"
-    sage_h3_node: str = "MiniMaxH3MemoryEfficientSageAttentionPatch"
-    # Spectrum step forecasting (alternative to FirstBlockCache; never both).
-    spectrum: bool = False
-    spectrum_node: str = "SpectrumApplyMiniMaxH3"
-    spectrum_blend_weight: float = 0.5
-    spectrum_degree: int = 1
-    spectrum_warmup_steps: int = 1
-    spectrum_tail_actual_steps: int = 1
-    spectrum_max_history: int = 8
-    # Draft profile: render small, upscale with a fast SPAN model, rescale to the final canvas.
-    draft_width: int = 960
-    draft_height: int = 544
-    draft_upscale: bool = True
-    upscale_model: str = "2xNomosUni_span_multijpg.safetensors"
-    final_steps: int = 20
-    draft_steps: int = 8
+    def options(self, key: str):
+        try:
+            return self.models[key]
+        except KeyError as error:
+            offered = ", ".join(self.models) or "none"
+            raise ValueError(f"Model '{key}' is not configured on {self.name}. Configured there: {offered}") from error
 
 
 @dataclass
 class Settings:
-    comfyui_url: str = "http://127.0.0.1:8188"
-    output_dir: Path = Path("~/Pictures/ComfyUI")
+    servers: dict[str, ServerConfig] = field(default_factory=dict)
+    default_server: str = "local"
+    output_dir: Path | None = None  # fixed override; None = working folder with fallback
+    fallback_output_dir: Path = FALLBACK_OUTPUT_DIR
     preview_px: int = 512
     max_wait: float = 120.0
-    default_steps: int = 25
-    default_cfg: float = 1.0
-    max_pixels: int = 2_097_152
     job_ttl: float = 1800.0
     save_policy: str = "default"
-    http_mode: bool = False
-    default_image_model: str = "qwen21"
-    default_video_model: str = "minimax_h3"
     max_video_seconds: float = 15.0
-    free_models_after: tuple[str, ...] = ("video",)
-    qwen21: Qwen21Files = field(default_factory=Qwen21Files)
-    minimax_h3: MinimaxH3Files = field(default_factory=MinimaxH3Files)
-    minimax_h3_accel: MinimaxH3Accel = field(default_factory=MinimaxH3Accel)
+    http_mode: bool = False
     http: HttpSettings = field(default_factory=HttpSettings)
     debug: bool = False
     source: Path | None = None
 
     def __post_init__(self) -> None:
-        self.output_dir = Path(self.output_dir).expanduser()
-        self.comfyui_url = self.comfyui_url.rstrip("/")
+        if not self.servers:
+            self.servers = {"local": default_local_server()}
+            self.default_server = "local"
+        if self.output_dir is not None:
+            self.output_dir = Path(self.output_dir).expanduser()
+        self.fallback_output_dir = Path(self.fallback_output_dir).expanduser()
 
-    def model_files(self, key: str):
-        """The configured file names for a recipe key, e.g. settings.model_files("qwen21")."""
-        return getattr(self, key)
+    def server(self, ref: str | None = None) -> ServerConfig:
+        """Find a server by id or display name, case-insensitively; None = the default server."""
+        if ref is None:
+            return self.servers[self.default_server]
+        wanted = _norm(ref)
+        for cfg in self.servers.values():
+            if wanted in (_norm(cfg.id), _norm(cfg.name)):
+                return cfg
+        names = ", ".join(f"{cfg.name} ({cfg.id})" for cfg in self.servers.values())
+        raise ValueError(f"Unknown server '{ref}'. Configured servers: {names}")
 
 
-def _accel(data: dict) -> "MinimaxH3Accel":
-    values = {name: _cast(field_.default, data[name]) for name, field_ in MinimaxH3Accel.__dataclass_fields__.items() if name in data}
-    return MinimaxH3Accel(**values)
+def _norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
-def _cast(default, value):
+def default_local_server() -> ServerConfig:
+    return ServerConfig(
+        id="local",
+        name="Local",
+        url="http://127.0.0.1:8188",
+        models={key: module.Options() for key, module in MODELS.items()},
+        default_image_model="minimax_h3_image",
+        default_video_model="minimax_h3",
+    )
+
+
+def _cast(default: Any, value: Any) -> Any:
     if isinstance(default, bool):
         return bool(value)
     if isinstance(default, int):
@@ -224,6 +161,60 @@ def _cast(default, value):
     if isinstance(default, float):
         return float(value)
     return str(value)
+
+
+def load_options(key: str, data: dict | None, where: str = "") -> Any:
+    """Build a recipe's Options from a TOML table. A nested `accel` table is flattened (0.2.x layout).
+    Unknown keys are rejected so typos do not silently fall back to defaults."""
+    if key not in MODELS:
+        raise ValueError(f"Unknown model '{key}'{where}. Known models: {', '.join(MODELS)}")
+    cls = MODELS[key].Options
+    data = dict(data or {})
+    data.update(data.pop("accel", {}) or {})
+    known = {f.name: f for f in fields(cls)}
+    unknown = sorted(set(data) - set(known))
+    if unknown:
+        raise ValueError(f"Unknown setting(s) for {key}{where}: {', '.join(unknown)}")
+    defaults = cls()
+    return cls(**{name: _cast(getattr(defaults, name), value) for name, value in data.items()})
+
+
+def _server_from_table(server_id: str, table: dict) -> ServerConfig:
+    where = f" under [servers.{server_id}]"
+    if "url" not in table:
+        raise ValueError(f"[servers.{server_id}] needs a url")
+    models_table = table.get("models") or {}
+    models = {key: load_options(key, value, where) for key, value in models_table.items()} or {
+        key: module.Options() for key, module in MODELS.items()
+    }
+    return ServerConfig(
+        id=server_id,
+        name=str(table.get("name", server_id)),
+        url=str(table["url"]),
+        temp_dir=Path(str(table["temp_dir"])) if table.get("temp_dir") else None,
+        free_after=tuple(str(x) for x in table.get("free_after", ["video"])),
+        default_image_model=table.get("default_image_model"),
+        default_video_model=table.get("default_video_model"),
+        models=models,
+    )
+
+
+def _legacy_server(data: dict) -> ServerConfig:
+    """The 0.2.x single-server layout as one server called "default"."""
+    qwen = dict(data.get("qwen21", {}) or {})
+    for old, new in (("default_steps", "steps"), ("default_cfg", "cfg"), ("max_pixels", "max_pixels")):
+        if old in data:
+            qwen.setdefault(new, data[old])
+    models = {"qwen21": load_options("qwen21", qwen), "minimax_h3": load_options("minimax_h3", data.get("minimax_h3"))}
+    return ServerConfig(
+        id="default",
+        name="Default",
+        url=str(data.get("comfyui_url", "http://127.0.0.1:8188")),
+        free_after=tuple(str(x) for x in data.get("free_models_after", ["video"])),
+        default_image_model=str(data.get("default_image_model", "qwen21")),
+        default_video_model=str(data.get("default_video_model", "minimax_h3")),
+        models=models,
+    )
 
 
 def resolve_path(explicit: str | Path | None) -> Path:
@@ -244,30 +235,26 @@ def load(explicit: str | Path | None = None, *, debug: bool = False, env: dict[s
     elif explicit:
         raise FileNotFoundError(f"Config file not found: {path}")
 
+    if data.get("servers"):
+        servers = {server_id: _server_from_table(server_id, table) for server_id, table in data["servers"].items()}
+        default_server = str(data.get("default_server", next(iter(servers))))
+    elif data:
+        servers = {"default": _legacy_server(data)}
+        default_server = "default"
+    else:
+        servers, default_server = {}, "local"
+
     http_data = data.get("http", {}) or {}
-    qwen_data = data.get("qwen21", {}) or {}
-    h3_data = data.get("minimax_h3", {}) or {}
     settings = Settings(
-        comfyui_url=str(data.get("comfyui_url", Settings.comfyui_url)),
-        output_dir=Path(str(data.get("output_dir", Settings.output_dir))),
+        servers=servers,
+        default_server=default_server,
+        output_dir=Path(str(data["output_dir"])) if data.get("output_dir") else None,
+        fallback_output_dir=Path(str(data.get("fallback_output_dir", FALLBACK_OUTPUT_DIR))),
         preview_px=int(data.get("preview_px", Settings.preview_px)),
         max_wait=float(data.get("max_wait", Settings.max_wait)),
-        default_steps=int(data.get("default_steps", Settings.default_steps)),
-        default_cfg=float(data.get("default_cfg", Settings.default_cfg)),
-        max_pixels=int(data.get("max_pixels", Settings.max_pixels)),
         job_ttl=float(data.get("job_ttl", Settings.job_ttl)),
         save_policy=str(data.get("save_policy", Settings.save_policy)),
-        default_image_model=str(data.get("default_image_model", Settings.default_image_model)),
-        default_video_model=str(data.get("default_video_model", Settings.default_video_model)),
         max_video_seconds=float(data.get("max_video_seconds", Settings.max_video_seconds)),
-        free_models_after=tuple(str(x) for x in data.get("free_models_after", list(Settings.free_models_after))),
-        qwen21=Qwen21Files(
-            diffusion_model=str(qwen_data.get("diffusion_model", Qwen21Files.diffusion_model)),
-            text_encoder=str(qwen_data.get("text_encoder", Qwen21Files.text_encoder)),
-            vae=str(qwen_data.get("vae", Qwen21Files.vae)),
-        ),
-        minimax_h3=MinimaxH3Files(**{k: str(h3_data.get(k, getattr(MinimaxH3Files, k))) for k in MinimaxH3Files.__dataclass_fields__}),
-        minimax_h3_accel=_accel(h3_data.get("accel", {}) or {}),
         http=HttpSettings(
             host=str(http_data.get("host", HttpSettings.host)),
             port=int(http_data.get("port", HttpSettings.port)),
@@ -276,8 +263,15 @@ def load(explicit: str | Path | None = None, *, debug: bool = False, env: dict[s
         debug=debug,
         source=path if path.is_file() else None,
     )
+    if settings.default_server not in settings.servers:
+        raise ValueError(f"default_server '{settings.default_server}' is not one of the configured servers: {', '.join(settings.servers)}")
+    for cfg in settings.servers.values():
+        for media in ("image", "video"):
+            key = getattr(cfg, f"default_{media}_model")
+            if key and key not in cfg.models:
+                raise ValueError(f"default_{media}_model '{key}' of server {cfg.id} has no [servers.{cfg.id}.models.{key}] section")
     if env.get("COMFYUI_URL"):
-        settings.comfyui_url = env["COMFYUI_URL"].rstrip("/")
+        settings.server().url = env["COMFYUI_URL"].rstrip("/")
     if env.get("COMFY_MCP_OUTPUT_DIR"):
         settings.output_dir = Path(env["COMFY_MCP_OUTPUT_DIR"]).expanduser()
     if env.get("COMFY_MCP_HTTP_TOKEN"):

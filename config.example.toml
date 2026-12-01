@@ -1,82 +1,106 @@
-# comfy-mcp configuration. Every key is optional; these are the defaults.
-# Copy to ~/.config/comfy-mcp/config.toml, or run `comfy-mcp init`.
+# comfy-mcp configuration: every option, with its default.
+# Copy to ~/.config/comfy-mcp/config.toml (or run `comfy-mcp init` for a short starter file).
 
-# ComfyUI HTTP endpoint. Env override: COMFYUI_URL
-comfyui_url = "http://127.0.0.1:8188"
+# ---------------------------------------------------------------- general
 
-# Where full-resolution results are written on this machine. Env override: COMFY_MCP_OUTPUT_DIR
-output_dir = "~/Pictures/ComfyUI"
+# Server each session starts on (an id from the [servers.*] tables below).
+# Switch during a session with the use_server tool; the switch is not remembered.
+default_server = "laptop"
+
+# Results are saved in the working folder of the app that started comfy-mcp (Claude Code, OMP, ...).
+# When that folder is your home folder or the disk root (as in the Claude or ChatGPT desktop apps),
+# or is not writable, they go here instead.
+fallback_output_dir = "~/Pictures/ComfyUI"
+
+# Fixed folder for every result, overriding the working folder. Env override: COMFY_MCP_OUTPUT_DIR
+# output_dir = "~/Pictures/ComfyUI"
+
+# Where full-size results go. "default": honour each call's save flag (save=true writes a file).
+# "never": never write to disk; results are handed out as one-shot download handles (HTTP mode, GET /dl/).
+# "always": always write a file. Env override: COMFY_MCP_SAVE_POLICY
+save_policy = "default"
 
 # Long edge of the inline JPEG preview returned to the calling model.
 preview_px = 512
 
-# Seconds a generate/edit call blocks before returning a job id for polling. Keep this below your
-# host's MCP tool-call timeout (see README "Host timeouts"). Env override: COMFY_MCP_MAX_WAIT
+# Seconds an image call blocks before returning a job id for polling. Keep this below your host's
+# MCP tool-call timeout (see README "Host timeouts"). Env override: COMFY_MCP_MAX_WAIT
 max_wait = 120
-
-# Sampling defaults for Qwen Image 2.1.
-default_steps = 25
-default_cfg = 1.0
-
-# Largest canvas accepted (width x height). 2_097_152 = 2 MP.
-max_pixels = 2097152
 
 # Seconds finished-but-unfetched results stay in memory.
 job_ttl = 1800
 
-# Where full-size results go. "default": honour each call's save flag (save=true writes to output_dir).
-# "never": never write to disk; results are handed out as one-shot download handles (HTTP mode, GET /dl/).
-# "always": always write to output_dir. Env override: COMFY_MCP_SAVE_POLICY
-save_policy = "default"
-
-# Image model used when a call does not pass `model`. Currently only "qwen21" is implemented.
-default_image_model = "qwen21"
-
-# Video model used when generate_video does not pass `model`, and the longest clip accepted (H3 max 15 s).
-default_video_model = "minimax_h3"
+# Longest video clip accepted, in seconds.
 max_video_seconds = 15
 
-# After which kinds of job ComfyUI should unload its models (POST /free). Video models are large and
-# would otherwise stay resident; images stay warm for fast iteration. Options: "video", "image".
-free_models_after = ["video"]
+# ---------------------------------------------------------------- servers
+# One table per ComfyUI server. `id` is the table name; `name` is what you say to switch to it.
+#
+#   url                  ComfyUI's HTTP address.
+#   temp_dir             Only for a ComfyUI on this same machine: its temp folder. comfy-mcp then
+#                        deletes every file it caused there after each job. Leave it out for a remote
+#                        server; files there are overwritten with a blank image over HTTP instead.
+#   free_after           Job kinds after which ComfyUI unloads its models ("image", "video").
+#   default_image_model  / default_video_model: used when a call does not name a model.
+#   [servers.<id>.models.<model>]
+#                        One table per model this server offers. An empty table uses the defaults;
+#                        any key below overrides one. A server offers only the models listed here.
+#
+# Models and their keys:
+#   minimax_h3_image  diffusion_model, text_encoder, vae, steps (6), cfg (1.0), sampler ("euler"),
+#                     scheduler ("simple"), max_pixels (4194304)
+#   qwen21            diffusion_model, text_encoder, vae, steps (25), cfg (1.0), max_pixels (2097152)
+#   minimax_h3        diffusion_model, reference_model, text_encoder, video_vae, audio_vae, turbo_lora,
+#                     turbo ("lora" | "fused" | "none"), sigma_shift_video / sigma_shift_audio (0 = off),
+#                     final_steps (20), draft_steps (8), draft_width (960), draft_height (544),
+#                     draft_upscale (true), upscale_model, and the acceleration switches
+#                     first_block_cache, sol_attn, sage_patch, spectrum, fused_modulation,
+#                     chunk_feed_forward with their fbc_* / sol_* / sage_* / spectrum_* / chunk_ff_* tuning.
+#                     The defaults are the CUDA profile (Sage + Sol-Attn + FirstBlockCache). Turn those
+#                     off on a server without the CUDA node packs (e.g. Apple Silicon).
 
-# Qwen Image 2.1 files as ComfyUI lists them (see `comfy-mcp check` or the list_models tool).
-# Defaults are Comfy-Org's INT8 repackaged names; change them if you use another precision or renamed files.
-[qwen21]
-diffusion_model = "qwen_image_2.1_int8_convrot.safetensors"
-text_encoder = "qwen3vl_8b_int8_convrot.safetensors"
-vae = "qwen_image_2.1_vae_bf16.safetensors"
+# A ComfyUI on this machine (Apple Silicon example).
+[servers.laptop]
+name = "Laptop"
+url = "http://127.0.0.1:8188"
+temp_dir = "~/ComfyUI/temp"
+free_after = ["image", "video"]
+default_image_model = "minimax_h3_image"
+default_video_model = "minimax_h3"
 
-# MiniMax H3 video files as ComfyUI lists them. Video also needs the ComfyUI-VideoHelperSuite node pack.
-[minimax_h3]
+[servers.laptop.models.minimax_h3_image]
+diffusion_model = "minimax_h3_image_pruned_int8_convrot.safetensors"
+text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+vae = "minimax_h3_image_vae_fp16.safetensors"
+
+[servers.laptop.models.minimax_h3]
 diffusion_model = "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
 reference_model = "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-video_vae = "minimax_h3_video_vae_fp16.safetensors"
-audio_vae = "minimax_h3_audio_vae_fp32.safetensors"
-turbo_lora = "minimax_h3_turbo_v4_step600_ema.safetensors"
+text_encoder = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
+turbo = "none"
+sigma_shift_video = 12.0
+sigma_shift_audio = 3.0
+first_block_cache = false
+sol_attn = false
+sage_patch = false
+draft_upscale = false
+draft_width = 832
+draft_height = 480
 
-# Acceleration for MiniMax H3 (see README "Speed"). Cache on finals only; drafts render small and upscale.
-# Node class names default to the FirstBlockCache and Sol-Attn packs; override fbc_node / sol_node if yours differ.
-[minimax_h3.accel]
-first_block_cache = true            # finals only; needs ComfyUI-MiniMaxH3-FirstBlockCache
-fbc_threshold = 0.08
-fbc_start_percent = 0.15
-fbc_end_percent = 0.9
-fbc_max_consecutive_hits = 2
-sol_attn = true                     # needs ComfyUI-sol-attn; strict mode fails loudly on fallback
-fused_modulation = false            # sol-attn pack kernel fusion; its modulation patch breaks on ComfyUI 0.36
-chunk_feed_forward = false
-sage_patch = true                   # KJNodes node-scoped Sage, applied before Sol-Attn
-spectrum = false                    # alternative to first_block_cache, never both
-draft_width = 960
-draft_height = 544
-draft_upscale = true
-upscale_model = "2xNomosUni_span_multijpg.safetensors"
-final_steps = 20
-draft_steps = 8
+# A remote CUDA server (NVIDIA GPU with the acceleration node packs).
+[servers.gpu-box]
+name = "GPU box"
+url = "http://192.0.2.10:8188"
+free_after = ["video"]
+default_image_model = "qwen21"
+default_video_model = "minimax_h3"
 
-# Streamable HTTP mode (`comfy-mcp --http`). Token is required. Env override: COMFY_MCP_HTTP_TOKEN
+[servers.gpu-box.models.qwen21]
+[servers.gpu-box.models.minimax_h3]
+
+# ---------------------------------------------------------------- HTTP mode
+# `comfy-mcp --http` serves Streamable HTTP for browser chat UIs. Token is required (16+ chars).
+# Env override: COMFY_MCP_HTTP_TOKEN
 [http]
 host = "127.0.0.1"
 port = 8765

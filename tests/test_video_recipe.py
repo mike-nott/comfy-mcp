@@ -1,6 +1,6 @@
 import pytest
 
-from comfy_mcp.config import MinimaxH3Files
+from comfy_mcp.recipes.minimax_h3 import Options as MinimaxH3Files
 from comfy_mcp.recipes import VIDEO_MODELS, minimax_h3, video_model
 
 FILES = MinimaxH3Files()
@@ -94,7 +94,7 @@ def test_registry():
 
 
 def test_accel_chain_final_and_draft():
-    from comfy_mcp.config import MinimaxH3Accel
+    from comfy_mcp.recipes.minimax_h3 import Options as MinimaxH3Accel
 
     accel = MinimaxH3Accel(sol_attn=True, sage_patch=True, fused_modulation=True, chunk_feed_forward=True)
     g, _ = minimax_h3.graph(FILES, prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=False, seed=1, accel=accel)
@@ -131,7 +131,7 @@ def test_accel_chain_final_and_draft():
 
 
 def test_accel_variants():
-    from comfy_mcp.config import MinimaxH3Accel
+    from comfy_mcp.recipes.minimax_h3 import Options as MinimaxH3Accel
 
     # Sage without the KJ node, and Spectrum instead of FBC
     accel = MinimaxH3Accel(sage_patch=True, sage_kj_node="", sol_attn=False, spectrum=True, first_block_cache=False)
@@ -145,7 +145,7 @@ def test_accel_variants():
 
 
 def test_accel_defaults_and_steps_override():
-    from comfy_mcp.config import MinimaxH3Accel
+    from comfy_mcp.recipes.minimax_h3 import Options as MinimaxH3Accel
 
     accel = MinimaxH3Accel()  # defaults: sage + sol + fbc on, fusion/spectrum off, upscale on
     g, _ = minimax_h3.graph(FILES, prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=False, seed=1, accel=accel, steps=14)
@@ -154,7 +154,39 @@ def test_accel_defaults_and_steps_override():
     off = MinimaxH3Accel(first_block_cache=False, draft_upscale=False, sol_attn=False, sage_patch=False)
     g, _ = minimax_h3.graph(FILES, prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=True, seed=1, accel=off)
     assert "25" not in g and "50" not in g and "22" not in g and g["6"]["inputs"]["width"] == 960 and g[minimax_h3.VIDEO_NODE]["inputs"]["images"] == ["12", 0]
-    assert minimax_h3.required_nodes(off, draft=True) == minimax_h3.REQUIRED_NODES
+    assert minimax_h3.required_nodes(off, draft=True) == minimax_h3.REQUIRED_NODES + ("MiniMaxH3TurboLoRA", "MiniMaxH3TurboSampler")
+    assert minimax_h3.required_nodes(off, draft=False) == minimax_h3.REQUIRED_NODES
     # no accel object: legacy behaviour
     g, _ = minimax_h3.graph(FILES, prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=False, seed=1)
     assert g["8"]["inputs"]["model"] == ["1", 0] and g["10"]["inputs"]["steps"] == 20
+
+
+
+def test_fused_turbo_profile():
+    """An Apple Silicon profile: fused turbo checkpoint, sigma shift, no acceleration, draft = smaller canvas only."""
+    mac = MinimaxH3Files(
+        diffusion_model="fused.safetensors", reference_model="fused.safetensors", text_encoder="enc_int8.safetensors",
+        turbo="fused", sigma_shift_video=12.0, sigma_shift_audio=3.0, first_block_cache=False, sol_attn=False, sage_patch=False,
+        draft_upscale=False, draft_width=832, draft_height=480, final_steps=4, draft_steps=4,
+    )
+    for draft, width in ((True, 832), (False, 1280)):
+        g, _ = minimax_h3.graph(mac, prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=draft, seed=1, accel=mac)
+        assert "20" not in g and "21" not in g  # no turbo LoRA nodes
+        assert g["29"] == {"class_type": "MiniMaxH3SigmaShift", "inputs": {"model": ["1", 0], "shift_video": 12.0, "shift_audio": 3.0}}
+        assert g["8"]["inputs"]["model"] == ["29", 0] and g["10"]["inputs"]["model"] == ["29", 0]
+        assert g["11"]["inputs"]["sampler"] == ["9", 0] and g["10"]["inputs"]["steps"] == 4
+        assert g["6"]["inputs"]["width"] == width and "50" not in g
+    # fused drafts are allowed for reference modes (no turbo LoRA restriction)
+    ref = minimax_h3.Reference("r.png [temp]", 640, 640)
+    g, _ = minimax_h3.graph(mac, prompt="p", mode="r2v", images=[ref], audio_token=None, seconds=5, orientation="landscape", draft=True, seed=1, accel=mac)
+    assert g["1"]["inputs"]["unet_name"] == "fused.safetensors" and g["6"]["class_type"] == "MiniMaxH3ReferenceToVideo"
+    assert minimax_h3.all_required_nodes(mac) == minimax_h3.REQUIRED_NODES + ("MiniMaxH3SigmaShift",)
+    files = minimax_h3.required_files(mac)
+    assert files[("UNETLoader", "unet_name")] == ["fused.safetensors"]
+    assert ("LoraLoader", "lora_name") not in files and ("UpscaleModelLoader", "model_name") not in files
+    assert minimax_h3.output_canvas(mac, "landscape", draft=True) == (832, 480)
+    assert minimax_h3.output_canvas(mac, "portrait", draft=True) == (480, 832)
+    assert minimax_h3.output_canvas(mac, "landscape", draft=False) == (1280, 704)
+    assert minimax_h3.output_canvas(MinimaxH3Files(), "landscape", draft=True) == (1280, 704)  # upscaled drafts are full size
+    with pytest.raises(ValueError, match="turbo must be one of"):
+        minimax_h3.graph(MinimaxH3Files(turbo="magic"), prompt="p", mode="t2v", images=[], audio_token=None, seconds=5, orientation="landscape", draft=False, seed=1)

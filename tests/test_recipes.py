@@ -1,6 +1,6 @@
 import pytest
 
-from comfy_mcp.config import Qwen21Files
+from comfy_mcp.recipes.qwen21 import Options as Qwen21Files
 from comfy_mcp.recipes import qwen21
 
 FILES = Qwen21Files()
@@ -59,5 +59,5 @@ def test_registry():
     from comfy_mcp.recipes import IMAGE_MODELS, image_model
 
     assert image_model("qwen21") is qwen21 and "qwen21" in IMAGE_MODELS
-    with pytest.raises(ValueError, match="Unknown image model 'nope'. Available: qwen21"):
+    with pytest.raises(ValueError, match="Unknown image model 'nope'. Available: minimax_h3_image, qwen21"):
         image_model("nope")

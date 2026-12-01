@@ -17,20 +17,23 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.types import Image
 
 from . import __version__
-from .comfy import ComfyClient, ComfyError
+from .comfy import ComfyError
 from .config import Settings
 from .downloads import URI_PREFIX, DownloadStore
-from .images import dimensions, load_audio_input, load_input, output_name, preview_jpeg, save_bytes, save_png
+from .images import dimensions, load_audio_input, load_input, output_name, preview_jpeg, resolve_output_dir, save_bytes, save_png
 from .jobs import Job, JobRegistry
-from .recipes import IMAGE_MODELS, VIDEO_MODELS, image_model, video_model
+from .recipes import IMAGE_MODELS, MODELS, VIDEO_MODELS, model as find_model
+from .servers import ServerPool, ServerRuntime
 
 INSTRUCTIONS = (
-    "Private media generation on a self-hosted ComfyUI; call list_models to see which models are available. "
-    "generate_image makes new images from text; edit_image changes or combines existing images given as file paths or base64. "
-    "An image call normally takes 20-60 seconds and blocks until the image is ready. If the server is busy the call may return a job_id "
-    "instead; poll it with wait_for_job or fetch_result. Results include a small preview and the path of the saved full-size file. "
-    "generate_video (MiniMax H3, 5-15 s clips with sound) takes minutes and always returns a job_id immediately: call "
-    "wait_for_job(job_id, timeout=600) or check job_status. Nothing is stored on the ComfyUI server and this MCP keeps no logs."
+    "Private media generation on self-hosted ComfyUI servers. Each session starts on the default server; "
+    "server_status lists the configured servers and use_server switches this session to another one. "
+    "list_models shows the models the current server offers. generate_image makes new images from text; "
+    "edit_image changes or combines existing images given as file paths or base64. An image call blocks until "
+    "the image is ready; if the server is busy it may return a job_id instead: poll it with wait_for_job or fetch_result. "
+    "Results include a small preview and the path of the saved full-size file. generate_video (5-15 s clips with sound) "
+    "takes minutes and always returns a job_id immediately: call wait_for_job(job_id, timeout=600) or check job_status. "
+    "Nothing is left on the ComfyUI server and this MCP keeps no logs."
 )
 
 MAX_SEED = 2**53 - 1
@@ -75,8 +78,15 @@ def _seed(seed: int | None) -> int:
     return seed
 
 
+def _session(ctx: Context | None) -> Any:
+    try:
+        return ctx.session if ctx is not None else None
+    except Exception:  # noqa: BLE001 - no live session (direct calls in tests)
+        return None
+
+
 def build_server(settings: Settings) -> MCPServer:
-    client = ComfyClient(settings.comfyui_url, debug=settings.debug)
+    pool = ServerPool(settings)
     registry = JobRegistry(settings.job_ttl)
     downloads = DownloadStore(settings.job_ttl)
     mcp = MCPServer(
@@ -90,65 +100,44 @@ def build_server(settings: Settings) -> MCPServer:
     for noisy in ("websockets", "websockets.client", "httpx", "httpcore"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
+    def current(ctx: Context | None) -> ServerRuntime:
+        return pool.active(_session(ctx))
+
     # ---- readiness --------------------------------------------------------
 
-    ready_until: dict[str, float] = {}
+    async def missing_for(rt: ServerRuntime, key: str) -> tuple[list[str], list[str]]:
+        """(missing files, missing nodes) for a model on a server, against what ComfyUI lists right now."""
+        recipe, opts = MODELS[key], rt.cfg.options(key)
+        wanted = recipe.required_files(opts)
+        listed = await asyncio.gather(*(rt.client.loader_choices(node, field) for node, field in wanted))
+        missing = [f"{name} (not listed by {node})" for ((node, _), names), have in zip(wanted.items(), listed) for name in names if name not in have]
+        nodes = recipe.all_required_nodes(opts)
+        present = await asyncio.gather(*(rt.client.object_info(name) for name in nodes))
+        return missing, [name for name, info in zip(nodes, present) if not info]
 
-    async def inventory() -> tuple[list[str], list[str], list[str], list[str]]:
-        return await asyncio.gather(
-            client.loader_choices("UNETLoader", "unet_name"),
-            client.loader_choices("CLIPLoader", "clip_name"),
-            client.loader_choices("VAELoader", "vae_name"),
-            client.loader_choices("LoraLoader", "lora_name"),
-        )
-
-    def missing_files(key: str, unets: list[str], clips: list[str], vaes: list[str], loras: list[str] | None = None) -> list[str]:
-        """Config keys whose file is not in the matching ComfyUI loader list. Field names map by convention:
-        *_model / diffusion_model -> UNET, *encoder* -> CLIP, *vae* -> VAE, *lora* -> LoRA."""
-        files = settings.model_files(key)
-        missing = []
-        for field, value in vars(files).items():
-            if "lora" in field:
-                choices = loras if loras is not None else [value]
-            elif "vae" in field:
-                choices = vaes
-            elif "encoder" in field:
-                choices = clips
-            else:
-                choices = unets
-            if value not in choices:
-                missing.append(f"{field} = {value!r}")
-        return missing
-
-    async def missing_nodes(names: tuple[str, ...]) -> list[str]:
-        present = await asyncio.gather(*(client.object_info(name) for name in names))
-        return [name for name, info in zip(names, present) if not info]
-
-    async def ensure_ready(key: str, kind: str = "image") -> None:
-        """Fail early with a readable message if the configured files (or, for video, the required
-        nodes) are not on the server. Cached for 60 s per model."""
-        if time.monotonic() < ready_until.get(key, 0.0):
+    async def ensure_ready(rt: ServerRuntime, key: str) -> None:
+        """Fail early with a readable message if the server is down or the configured files or required
+        nodes are missing. Cached for 60 s per server and model."""
+        if time.monotonic() < rt.ready_until.get(key, 0.0):
             return
-        recipe = image_model(key) if kind == "image" else video_model(key)
-        unets, clips, vaes, loras = await inventory()
-        missing = missing_files(key, unets, clips, vaes, loras)
-        if missing:
+        if await rt.client.probe() is None:
+            raise ComfyError(f"{rt.cfg.name} ({rt.cfg.url}) is not reachable. Start its ComfyUI or switch with use_server.")
+        files, nodes = await missing_for(rt, key)
+        name = MODELS[key].NAME
+        if files:
             raise ComfyError(
-                f"ComfyUI does not have the configured {recipe.NAME} file(s): "
-                + "; ".join(missing)
-                + f". Call list_models to see what is installed and set the [{key}] keys in the comfy-mcp config file."
+                f"{rt.cfg.name} does not have the configured {name} file(s): {'; '.join(files)}. "
+                f"Call list_models to see what is installed and fix [servers.{rt.cfg.id}.models.{key}] in the comfy-mcp config."
             )
-        if kind == "video":
-            needed = recipe.required_nodes(settings.minimax_h3_accel, draft=False) + recipe.required_nodes(settings.minimax_h3_accel, draft=True)
-            absent = await missing_nodes(tuple(dict.fromkeys(needed)))
-            if absent:
-                hint = " Install the ComfyUI-VideoHelperSuite custom node pack." if "VHS_VideoCombine" in absent else ""
-                if any(n in absent for n in recipe.required_nodes(settings.minimax_h3_accel, False) + recipe.required_nodes(settings.minimax_h3_accel, True) if n not in recipe.REQUIRED_NODES):
-                    hint += " Install the acceleration node pack(s) or turn the option off under [minimax_h3.accel]."
-                raise ComfyError(f"ComfyUI is missing node(s) needed for {recipe.NAME} video: {', '.join(absent)}.{hint}")
-        ready_until[key] = time.monotonic() + 60.0
+        if nodes:
+            hint = " Install the ComfyUI-VideoHelperSuite custom node pack." if "VHS_VideoCombine" in nodes else ""
+            raise ComfyError(
+                f"{rt.cfg.name} is missing node(s) needed for {name}: {', '.join(nodes)}.{hint} "
+                f"Turn optional acceleration off under [servers.{rt.cfg.id}.models.{key}] if those packs are not installed there."
+            )
+        rt.ready_until[key] = time.monotonic() + 60.0
 
-    async def adapt_to_schema(graph: dict, node_ids: tuple[str, ...]) -> list[str]:
+    async def adapt_to_schema(rt: ServerRuntime, graph: dict, node_ids: tuple[str, ...]) -> list[str]:
         """Drop inputs an optional patch node does not declare (packs differ in option names) so a
         config mismatch degrades to defaults instead of a ComfyUI validation error. Returns notes."""
         notes = []
@@ -156,7 +145,7 @@ def build_server(settings: Settings) -> MCPServer:
             node = graph.get(node_id)
             if not node:
                 continue
-            info = await client.object_info(node["class_type"])
+            info = await rt.client.object_info(node["class_type"])
             declared = set(info.get("input", {}).get("required", {})) | set(info.get("input", {}).get("optional", {}))
             if not declared:
                 continue
@@ -166,17 +155,17 @@ def build_server(settings: Settings) -> MCPServer:
                     del node["inputs"][name]
         return notes
 
-    def resolve_model(model: str | None):
-        key = (model or settings.default_image_model).strip().lower()
-        return key, image_model(key)
-
-    def resolve_video_model(model: str | None):
-        key = (model or settings.default_video_model).strip().lower()
-        return key, video_model(key)
+    def resolve(rt: ServerRuntime, model: str | None, media: str):
+        key = (model or getattr(rt.cfg, f"default_{media}_model") or "").strip().lower()
+        if not key:
+            raise ValueError(f"{rt.cfg.name} has no {media} model configured.")
+        recipe = find_model(key, media)
+        return key, recipe, rt.cfg.options(key)
 
     # ---- job plumbing -----------------------------------------------------
 
     def start_job(
+        rt: ServerRuntime,
         kind: str,
         params: dict[str, Any],
         graph: dict,
@@ -185,7 +174,11 @@ def build_server(settings: Settings) -> MCPServer:
         temp_tokens: list[str] | None = None,
         media: str = "image",
         history_node: str | None = None,
+        sweep_prefix: str | None = None,
     ) -> Job:
+        client = rt.client
+        params["server"] = rt.cfg.name
+
         async def runner(job: Job):
             job.started = time.monotonic()
             try:
@@ -193,7 +186,9 @@ def build_server(settings: Settings) -> MCPServer:
             finally:
                 for token in temp_tokens or []:
                     await client.scrub_temp(token)
-                if media in settings.free_models_after and not registry.active_except(job):
+                if sweep_prefix:
+                    client.sweep_local_temp(sweep_prefix)
+                if media in rt.cfg.free_after and not registry.active_except(job):
                     job.message = "unloading models"
                     await client.free_models()
 
@@ -226,7 +221,7 @@ def build_server(settings: Settings) -> MCPServer:
                 graph, save_node=save_node, expected=expected, on_progress=on_progress, on_submitted=on_submitted, history_node=history_node
             )
 
-        return registry.create(kind, params, runner, media=media)
+        return registry.create(kind, params, runner, media=media, server_id=rt.cfg.id, server_name=rt.cfg.name)
 
     async def report(ctx: Context, job: Job) -> None:
         try:
@@ -253,8 +248,11 @@ def build_server(settings: Settings) -> MCPServer:
                 await report(ctx, job)
         return True
 
+    def save_dir():
+        return resolve_output_dir(settings.output_dir, settings.fallback_output_dir)
+
     def delivery(save: bool) -> str:
-        """How full-size results leave: "file" (output_dir), "handle" (download handle) or "base64"."""
+        """How full-size results leave: "file" (saved in the working or fallback folder), "handle" (download handle) or "base64"."""
         if settings.save_policy == "always":
             return "file"
         if settings.save_policy == "never":
@@ -293,7 +291,7 @@ def build_server(settings: Settings) -> MCPServer:
         run_time = (job.finished or time.monotonic()) - (job.started or job.created)
         head = (
             f"{params['model']} · {count} image{'s' if count > 1 else ''} · {width}×{height} · seed {params['seed']}"
-            f" · {params['steps']} steps · cfg {params['cfg']} · {run_time:.1f} s"
+            f" · {params['steps']} steps · cfg {params['cfg']} · {run_time:.1f} s · on {params.get('server', '?')}"
         )
         lines = [head]
         mode = delivery(save)
@@ -308,7 +306,7 @@ def build_server(settings: Settings) -> MCPServer:
             lines += handle_lines(job)
         elif mode == "file":
             if job.saved is None:
-                job.saved = [str(save_png(png, settings.output_dir, params["seed"], i, count)) for i, png in enumerate(job.results)]
+                job.saved = [str(save_png(png, save_dir(), params["seed"], i, count)) for i, png in enumerate(job.results)]
             lines += [f"saved: {path}" for path in job.saved]
         else:
             lines += [f"image {i + 1} png_base64: {base64.b64encode(png).decode()}" for i, png in enumerate(job.results or [])]
@@ -323,7 +321,7 @@ def build_server(settings: Settings) -> MCPServer:
         run_time = (job.finished or time.monotonic()) - (job.started or job.created)
         head = (
             f"{params['model']} · {params['mode']} · {params['width']}×{params['height']} · {params['seconds']} s · seed {params['seed']}"
-            f" · {params['steps']} steps{' (draft)' if params.get('draft') else ''} · {run_time:.1f} s"
+            f" · {params['steps']} steps{' (draft)' if params.get('draft') else ''} · {run_time:.1f} s · on {params.get('server', '?')}"
         )
         if params.get("accel"):
             head += " · accel: " + ", ".join(params["accel"])
@@ -345,7 +343,7 @@ def build_server(settings: Settings) -> MCPServer:
             lines += handle_lines(job)
         elif mode == "file":
             if job.saved is None:
-                job.saved = [str(save_bytes(data, settings.output_dir, params["seed"], i, len(job.files), _ext(name))) for i, (name, data) in enumerate(job.files)]
+                job.saved = [str(save_bytes(data, save_dir(), params["seed"], i, len(job.files), _ext(name))) for i, (name, data) in enumerate(job.files)]
                 job.files = None  # bytes are on disk now; keep the paths and the poster
             lines += [f"saved: {path}" for path in job.saved]
         else:
@@ -378,32 +376,31 @@ def build_server(settings: Settings) -> MCPServer:
         count: int = 1,
         save: bool = True,
     ) -> list[Any]:
-        """Generate new image(s) from a text prompt.
+        """Generate new image(s) from a text prompt on the current server.
 
-        model: which image model to use; omit for the configured default. Currently available: "qwen21"
-        (Qwen Image 2.1). list_models shows what is installed and ready.
+        model: omit for the current server's default image model (list_models shows what it offers,
+        e.g. "minimax_h3_image" or "qwen21").
         Canvas: give width and height (multiples of 32, default 1024×1024) or an aspect preset:
         square, landscape (1344×768), portrait (768×1344), wide (1536×640), tall (640×1536).
         seed: omit for random; the seed used is always returned so a result can be reproduced.
-        steps default 25, cfg default 1.0 (Qwen 2.1 works best at cfg 1.0; a negative prompt only
-        matters when cfg > 1). count 1-4 images in one run.
-        save=true writes full-size PNGs to the configured output folder and returns their paths plus
-        a small preview of each; save=false returns base64 PNG in the text instead of writing files.
-        Blocks until done (typically 20-60 s). If it returns JSON with a job_id, the server was busy:
-        use wait_for_job(job_id).
+        steps / cfg: omit for the model's defaults. count 1-4 images in one run.
+        save=true writes full-size PNGs to the working folder (or the configured fallback folder) and
+        returns their paths plus a small preview of each.
+        Blocks until done. If it returns JSON with a job_id, the server was busy: use wait_for_job(job_id).
         """
-        steps = steps or settings.default_steps
-        cfg = settings.default_cfg if cfg is None else cfg
+        rt = current(ctx)
+        key, recipe, opts = resolve(rt, model, "image")
+        steps = steps or opts.steps
+        cfg = opts.cfg if cfg is None else cfg
         _clamp_sampling(steps, cfg, count)
         if not prompt.strip():
             raise ValueError("prompt is required")
-        key, recipe = resolve_model(model)
-        w, h = recipe.canvas(width, height, aspect=aspect, max_pixels=settings.max_pixels)
-        await ensure_ready(key)
+        w, h = recipe.canvas(width, height, aspect=aspect, max_pixels=opts.max_pixels)
+        await ensure_ready(rt, key)
         chosen = _seed(seed)
-        graph = recipe.text_graph(settings.model_files(key), prompt=prompt, negative=negative, width=w, height=h, seed=chosen, steps=steps, cfg=cfg, count=count)
+        graph = recipe.text_graph(opts, prompt=prompt, negative=negative, width=w, height=h, seed=chosen, steps=steps, cfg=cfg, count=count)
         params = {"model": recipe.NAME, "model_key": key, "seed": chosen, "width": w, "height": h, "steps": steps, "cfg": cfg, "count": count}
-        job = start_job("generate", params, graph, count, recipe.SAVE_NODE)
+        job = start_job(rt, "generate", params, graph, count, recipe.SAVE_NODE)
         if await await_job(ctx, job, settings.max_wait):
             return finished_content(job, save)
         return [pending_content(job)]
@@ -426,46 +423,51 @@ def build_server(settings: Settings) -> MCPServer:
         count: int = 1,
         save: bool = True,
     ) -> list[Any]:
-        """Edit one image, or compose a new image from 2-4 reference images.
+        """Edit one image, or compose a new image from 2-4 reference images, on the current server.
 
-        model: which image model to use; omit for the configured default. Currently available: "qwen21".
+        model: omit for the current server's default image model.
         (`prompt` and `reference_images` are accepted as aliases for `instruction` and `images`.)
-        images: 1-4 local file paths (or data:/base64 strings). ORDER MATTERS: the first image is
-        the base/subject and sets the output canvas (unless width/height are given); it is fitted and
-        padded, never stretched. Later images are supporting references at ~1 MP.
-        instruction: start with the operation ("Replace the background with…", "Put the person from
-        <image1> into the scene from <image2>…"). Say what comes from each reference, what must stay
-        recognizable and what must change. For placing a subject into a scene: subject FIRST, scene
-        SECOND, with explicit <image1>/<image2> roles.
-        Other parameters and the return value match generate_image.
+        images: 1-4 local file paths (or data:/base64 strings). ORDER MATTERS: the first image is the
+        picture being edited and sets the output canvas (unless width/height are given).
+        MiniMax H3 Image: refer to the references as <Picture 1> ... <Picture 4> in the instruction.
+        Qwen Image 2.1: use <image1>, <image2>; for placing a subject into a scene put the subject first.
+        Start the instruction with the operation ("Change the jacket in <Picture 1> to red") and say what
+        must stay the same. Other parameters and the return value match generate_image.
         """
+        rt = current(ctx)
         instruction = instruction or prompt
         images = images or reference_images or []
-        steps = steps or settings.default_steps
-        cfg = settings.default_cfg if cfg is None else cfg
+        key, recipe, opts = resolve(rt, model, "image")
+        steps = steps or opts.steps
+        cfg = opts.cfg if cfg is None else cfg
         _clamp_sampling(steps, cfg, count)
         if not instruction.strip():
             raise ValueError("instruction is required")
         if not images:
             raise ValueError("at least one reference image is required")
-        key, recipe = resolve_model(model)
         if len(images) > recipe.MAX_REFERENCES:
             raise ValueError(f"at most {recipe.MAX_REFERENCES} reference images for {recipe.NAME}")
-        await ensure_ready(key)
+        await ensure_ready(rt, key)
         loaded = [await asyncio.to_thread(load_input, item) for item in images]
         first_w, first_h = loaded[0][1], loaded[0][2]
-        w, h = recipe.canvas(width, height, aspect=None, max_pixels=settings.max_pixels, fallback=(first_w, first_h))
+        w, h = recipe.canvas(width, height, aspect=None, max_pixels=opts.max_pixels, fallback=(first_w, first_h))
         references = []
-        for png, rw, rh in loaded:
-            token = await client.upload_temp(png)
-            references.append(recipe.Reference(token, rw, rh))
+        tokens: list[str] = []
+        try:
+            for png, rw, rh in loaded:
+                token = await rt.client.upload_temp(png)
+                tokens.append(token)
+                references.append(recipe.Reference(token, rw, rh))
+        except Exception:
+            for token in tokens:
+                await rt.client.scrub_temp(token)
+            raise
         chosen = _seed(seed)
         graph = recipe.edit_graph(
-            settings.model_files(key),
-            instruction=instruction, negative=negative, references=references, width=w, height=h, seed=chosen, steps=steps, cfg=cfg, count=count
+            opts, instruction=instruction, negative=negative, references=references, width=w, height=h, seed=chosen, steps=steps, cfg=cfg, count=count
         )
         params = {"model": recipe.NAME, "model_key": key, "seed": chosen, "width": w, "height": h, "steps": steps, "cfg": cfg, "count": count, "references": len(references)}
-        job = start_job("edit", params, graph, count, recipe.SAVE_NODE, temp_tokens=[ref.token for ref in references])
+        job = start_job(rt, "edit", params, graph, count, recipe.SAVE_NODE, temp_tokens=tokens)
         if await await_job(ctx, job, settings.max_wait):
             return finished_content(job, save)
         return [pending_content(job)]
@@ -487,123 +489,167 @@ def build_server(settings: Settings) -> MCPServer:
         save: bool = True,
         wait: float = 0.0,
     ) -> list[Any]:
-        """Generate a short video clip with sound (MiniMax H3). ASYNC: returns a job_id immediately;
-        then call wait_for_job(job_id, timeout=600) or job_status(job_id).
+        """Generate a short video clip with sound on the current server. ASYNC: returns a job_id
+        immediately; then call wait_for_job(job_id, timeout=600) or job_status(job_id).
 
         mode: "t2v" text only; "i2v" images=[first frame] or [first, last]; "r2v" images=1-3 references
         of a subject/style (not a starting frame); "refav" references plus audio=<clip path> to follow.
         seconds: 5-15, snapped to the model's frame grid (the effective length is returned).
         orientation: "landscape" (1280×704) or "portrait" (704×1280).
-        draft=true: 8-step turbo preview rendered small and upscaled (t2v/i2v only, much faster);
-        reuse the seed for the final. steps: override the step count (final default 20, draft 8).
-        save=true writes the MP4 to the configured output folder; the result carries the path and a
-        first-frame preview. wait>0 blocks up to that many seconds before returning the job_id.
+        draft=true: a faster preview rendered at a smaller canvas (how much faster depends on the
+        server); reuse the seed for the final. steps: override the server's step count.
+        save=true writes the MP4 to the working folder; the result carries the path and a first-frame
+        preview. wait>0 blocks up to that many seconds before returning the job_id.
         """
+        rt = current(ctx)
         if not prompt.strip():
             raise ValueError("prompt is required")
         if not 1 <= seconds <= settings.max_video_seconds:
             raise ValueError(f"seconds must be between 1 and {settings.max_video_seconds:g}")
-        key, recipe = resolve_video_model(model)
-        mode = mode.strip().lower()
-        await ensure_ready(key, "video")
-        temp_tokens: list[str] = []
-        references = []
-        for item in images or []:
-            png, w, h = await asyncio.to_thread(load_input, item)
-            token = await client.upload_temp(png)
-            temp_tokens.append(token)
-            references.append(recipe.Reference(token, w, h))
-        audio_token = None
-        if audio:
-            data, suffix = await asyncio.to_thread(load_audio_input, audio)
-            audio_token = await client.upload_temp(data, suffix, "application/octet-stream")
-            temp_tokens.append(audio_token)
         if steps is not None and not 1 <= steps <= 60:
             raise ValueError("steps must be between 1 and 60")
-        chosen = _seed(seed)
-        accel = settings.minimax_h3_accel
-        graph, frame_count = recipe.graph(
-            settings.model_files(key), prompt=prompt, mode=mode, images=references, audio_token=audio_token,
-            seconds=seconds, orientation=orientation, draft=draft, seed=chosen, steps=steps, accel=accel,
-        )
-        notes = await adapt_to_schema(graph, recipe.PATCH_NODES)
-        width, height = recipe.canvas(orientation)
+        key, recipe, opts = resolve(rt, model, "video")
+        mode = mode.strip().lower()
+        await ensure_ready(rt, key)
+        temp_tokens: list[str] = []
+        try:
+            references = []
+            for item in images or []:
+                png, w, h = await asyncio.to_thread(load_input, item)
+                token = await rt.client.upload_temp(png)
+                temp_tokens.append(token)
+                references.append(recipe.Reference(token, w, h))
+            audio_token = None
+            if audio:
+                data, suffix = await asyncio.to_thread(load_audio_input, audio)
+                audio_token = await rt.client.upload_temp(data, suffix, "application/octet-stream")
+                temp_tokens.append(audio_token)
+            chosen = _seed(seed)
+            graph, frame_count = recipe.graph(
+                opts, prompt=prompt, mode=mode, images=references, audio_token=audio_token,
+                seconds=seconds, orientation=orientation, draft=draft, seed=chosen, steps=steps, accel=opts,
+            )
+        except Exception:
+            for token in temp_tokens:
+                await rt.client.scrub_temp(token)
+            raise
+        notes = await adapt_to_schema(rt, graph, recipe.PATCH_NODES)
+        width, height = recipe.output_canvas(opts, orientation, draft)
         params = {
             "model": recipe.NAME, "model_key": key, "mode": mode, "seed": chosen, "width": width, "height": height,
             "seconds": recipe.seconds_for(frame_count), "frames": frame_count, "steps": graph["10"]["inputs"]["steps"],
             "draft": draft, "references": len(references), "audio": bool(audio_token),
-            "accel": recipe.accel_summary(accel, draft), "notes": notes,
+            "accel": recipe.accel_summary(opts, draft), "notes": notes,
         }
-        job = start_job("video", params, graph, 1, recipe.POSTER_NODE, temp_tokens=temp_tokens, media="video", history_node=recipe.VIDEO_NODE)
+        prefix = graph[recipe.VIDEO_NODE]["inputs"]["filename_prefix"]
+        job = start_job(
+            rt, "video", params, graph, 1, recipe.POSTER_NODE, temp_tokens=temp_tokens, media="video",
+            history_node=recipe.VIDEO_NODE, sweep_prefix=prefix,
+        )
         if wait > 0 and await await_job(ctx, job, wait):
             return finished_content(job, save)
         return [pending_content(job)]
 
     @mcp.tool()
     @friendly
-    async def server_status() -> dict[str, Any]:
-        """Check the ComfyUI server: reachability, version, GPU memory, queue length and whether
-        someone else's job is running (this MCP always queues behind it)."""
-        status = await client.status()
-        ours = {job.prompt_id for job in registry.active() if job.prompt_id}
-        running = status.pop("running_prompt_ids", [])
-        pending = status.pop("pending_prompt_ids", [])
-        status["foreign_job_running"] = any(pid not in ours for pid in running)
-        status["foreign_jobs_pending"] = sum(1 for pid in pending if pid not in ours)
-        status["our_active_jobs"] = [job.public() for job in registry.active()]
-        status["output_dir"] = str(settings.output_dir)
-        return status
+    async def use_server(ctx: Context, server: str) -> dict[str, Any]:
+        """Switch this session to another configured ComfyUI server, by name or id (see server_status).
+        The switch lasts for this session only; new sessions start on the default server. If the server
+        does not answer, nothing changes and the reply says so."""
+        target = pool.find(server)
+        here = current(ctx)
+        stats = await target.client.probe()
+        if stats is None:
+            return {
+                "switched": False,
+                "message": f"{target.cfg.name} ({target.cfg.url}) is not reachable; still using {here.cfg.name}.",
+                "current_server": here.cfg.name,
+            }
+        pool.set_active(_session(ctx), target)
+        return {
+            "switched": True,
+            "current_server": target.cfg.name,
+            "url": target.cfg.url,
+            "comfyui_version": stats.get("system", {}).get("comfyui_version"),
+            "models": {key: MODELS[key].NAME for key in target.cfg.models},
+            "default_image_model": target.cfg.default_image_model,
+            "default_video_model": target.cfg.default_video_model,
+        }
 
     @mcp.tool()
     @friendly
-    async def list_models() -> dict[str, Any]:
-        """List the image and video models this server can drive (keys for the `model` parameter) with their
-        readiness, plus everything ComfyUI currently has installed."""
-        unets, clips, vaes, loras = await inventory()
-        image_models = {}
-        for key, recipe in IMAGE_MODELS.items():
-            files = settings.model_files(key)
-            missing = missing_files(key, unets, clips, vaes)
-            image_models[key] = {
+    async def server_status(ctx: Context) -> dict[str, Any]:
+        """All configured ComfyUI servers (reachable or not, which one this session uses), plus the current
+        server's version, memory, queue (this MCP always queues behind other people's jobs), our active
+        jobs and the folder results are saved to."""
+        here = current(ctx)
+        probes = await asyncio.gather(*(rt.client.probe() for rt in pool.runtimes.values()))
+        servers = []
+        for rt, stats in zip(pool.runtimes.values(), probes):
+            servers.append(
+                {
+                    "name": rt.cfg.name,
+                    "id": rt.cfg.id,
+                    "url": rt.cfg.url,
+                    "current": rt is here,
+                    "default": rt.cfg.id == settings.default_server,
+                    "reachable": stats is not None,
+                    "comfyui_version": (stats or {}).get("system", {}).get("comfyui_version"),
+                    "models": list(rt.cfg.models),
+                }
+            )
+        result: dict[str, Any] = {"current_server": here.cfg.name, "servers": servers, "save_folder": str(save_dir())}
+        if any(s["current"] and s["reachable"] for s in servers):
+            status = await here.client.status()
+            ours = {job.prompt_id for job in registry.active() if job.prompt_id}
+            running = status.pop("running_prompt_ids", [])
+            pending = status.pop("pending_prompt_ids", [])
+            status["foreign_job_running"] = any(pid not in ours for pid in running)
+            status["foreign_jobs_pending"] = sum(1 for pid in pending if pid not in ours)
+            result["current"] = status
+        else:
+            result["current"] = {"reachable": False, "message": f"{here.cfg.name} ({here.cfg.url}) is not reachable"}
+        result["our_active_jobs"] = [job.public() for job in registry.active()]
+        return result
+
+    async def models_report(rt: ServerRuntime) -> dict[str, Any]:
+        if await rt.client.probe() is None:
+            return {"server": rt.cfg.name, "reachable": False, "message": f"{rt.cfg.name} ({rt.cfg.url}) is not reachable"}
+        report: dict[str, Any] = {"server": rt.cfg.name, "reachable": True, "image_models": {}, "video_models": {}}
+        for key in rt.cfg.models:
+            recipe, opts = MODELS[key], rt.cfg.options(key)
+            files, nodes = await missing_for(rt, key)
+            entry: dict[str, Any] = {
                 "name": recipe.NAME,
-                "default": key == settings.default_image_model,
-                "supports": ["generate_image", "edit_image"],
-                "configured_files": {"diffusion_model": files.diffusion_model, "text_encoder": files.text_encoder, "vae": files.vae},
-                "ready": not missing,
-                "missing": missing,
-                "hint": None if not missing else f"Set the [{key}] keys in the comfy-mcp config file to filenames from the installed lists.",
+                "default": key == getattr(rt.cfg, f"default_{recipe.MEDIA}_model"),
+                "ready": not files and not nodes,
+                "missing_files": files,
+                "missing_nodes": nodes,
             }
-        video_models = {}
-        for key, recipe in VIDEO_MODELS.items():
-            files = settings.model_files(key)
-            missing = missing_files(key, unets, clips, vaes, loras)
-            absent = await missing_nodes(recipe.REQUIRED_NODES)
-            accel = settings.minimax_h3_accel
-            accel_names = tuple(n for n in (accel.fbc_node, accel.sol_node, accel.fused_modulation_node, accel.chunk_ff_node, accel.spectrum_node, accel.sage_kj_node, accel.sage_h3_node, "UpscaleModelLoader") if n)
-            accel_absent = set(await missing_nodes(accel_names))
-            video_models[key] = {
-                "name": recipe.NAME,
-                "default": key == settings.default_video_model,
-                "supports": ["generate_video"],
-                "modes": list(recipe.MODES),
-                "configured_files": dict(vars(files)),
-                "ready": not missing and not absent,
-                "missing": missing,
-                "missing_nodes": absent,
-                "accel": {
-                    "enabled": recipe.accel_summary(accel, draft=False) + recipe.accel_summary(accel, draft=True),
-                    "nodes_present": {name: name not in accel_absent for name in accel_names},
-                },
-                "hint": None
-                if not missing and not absent
-                else ("Install the ComfyUI-VideoHelperSuite node pack. " if "VHS_VideoCombine" in absent else "")
-                + (f"Set the [{key}] keys in the comfy-mcp config file to filenames from the installed lists." if missing else ""),
-            }
-        return {
-            "image_models": image_models,
-            "video_models": video_models,
-            "installed": {"diffusion_models": unets, "text_encoders": clips, "vaes": vaes, "loras": loras},
-        }
+            if recipe.MEDIA == "image":
+                entry["supports"] = ["generate_image", "edit_image"]
+                entry["max_references"] = recipe.MAX_REFERENCES
+            else:
+                entry["supports"] = ["generate_video"]
+                entry["modes"] = list(recipe.MODES)
+                entry["accel"] = sorted(set(recipe.accel_summary(opts, False) + recipe.accel_summary(opts, True)))
+            report[f"{recipe.MEDIA}_models"][key] = entry
+        unets, clips, vaes, loras = await asyncio.gather(
+            rt.client.loader_choices("UNETLoader", "unet_name"),
+            rt.client.loader_choices("CLIPLoader", "clip_name"),
+            rt.client.loader_choices("VAELoader", "vae_name"),
+            rt.client.loader_choices("LoraLoader", "lora_name"),
+        )
+        report["installed"] = {"diffusion_models": unets, "text_encoders": clips, "vaes": vaes, "loras": loras}
+        report["other_servers"] = [other.cfg.name for other in pool.runtimes.values() if other is not rt]
+        return report
+
+    @mcp.tool()
+    @friendly
+    async def list_models(ctx: Context) -> dict[str, Any]:
+        """The image and video models the current server offers (keys for the `model` parameter), with
+        their readiness and anything missing, plus every file ComfyUI there lists."""
+        return await models_report(current(ctx))
 
     @mcp.tool()
     @friendly
@@ -624,7 +670,7 @@ def build_server(settings: Settings) -> MCPServer:
     @mcp.tool(structured_output=False)
     @friendly
     async def fetch_result(job_id: str, save: bool = True) -> list[Any]:
-        """Return the images of a finished job (preview + saved path). Works again for a job that was already
+        """Return the result of a finished job (preview + saved path). Works again for a job that was already
         delivered, returning the same paths. Fails if the job is not done yet."""
         job = registry.get(job_id)
         if job.state in ("queued", "running"):
@@ -634,27 +680,29 @@ def build_server(settings: Settings) -> MCPServer:
     @mcp.tool()
     @friendly
     async def cancel_job(job_id: str) -> dict[str, Any]:
-        """Cancel one of this server's own jobs: removes it from the ComfyUI queue or interrupts it if running."""
+        """Cancel one of this MCP's own jobs: removes it from its server's queue or interrupts it if running."""
         job = await registry.cancel(job_id)
         return job.public()
 
-    # ---- prompt + resource -----------------------------------------------
+    # ---- prompts + resource ----------------------------------------------
 
-    @mcp.prompt(name="image_prompt_guidance", description="How to write prompts and edit instructions for the available image models")
+    def guidance(media: str, model: str | None) -> str:
+        if model:
+            return find_model(model.strip().lower(), media).GUIDANCE
+        pool_models = IMAGE_MODELS if media == "image" else VIDEO_MODELS
+        return "\n\n".join(recipe.GUIDANCE for recipe in pool_models.values())
+
+    @mcp.prompt(name="image_prompt_guidance", description="How to write prompts and edit instructions for the image models")
     def image_prompt_guidance(model: str | None = None) -> str:
-        if model:
-            return image_model(model.strip().lower()).GUIDANCE
-        return "\n\n".join(recipe.GUIDANCE for recipe in IMAGE_MODELS.values())
+        return guidance("image", model)
 
-    @mcp.prompt(name="video_prompt_guidance", description="How to write prompts for the available video models")
+    @mcp.prompt(name="video_prompt_guidance", description="How to write prompts for the video models")
     def video_prompt_guidance(model: str | None = None) -> str:
-        if model:
-            return video_model(model.strip().lower()).GUIDANCE
-        return "\n\n".join(recipe.GUIDANCE for recipe in VIDEO_MODELS.values())
+        return guidance("video", model)
 
-    @mcp.resource("comfyui://models", name="models", description="Live model inventory from ComfyUI", mime_type="application/json")
+    @mcp.resource("comfyui://models", name="models", description="Live model inventory of the default ComfyUI server", mime_type="application/json")
     async def models_resource() -> str:
-        return json.dumps(await list_models(), indent=2)
+        return json.dumps(await models_report(pool.default), indent=2)
 
     mcp.comfy_downloads = downloads  # served by http.py at GET /dl/<handle>
     return mcp

@@ -1,8 +1,9 @@
 """Minimal ComfyUI client: submit a graph, stream results over the websocket, clean up.
 
-Privacy: outputs arrive as websocket frames (never written on the server), reference
-uploads go to ComfyUI's temp folder, and the history entry is deleted once the prompt
-has finished. This module never logs; `debug` writes terse lines to stderr only.
+Privacy: images arrive as websocket frames (never written on the server); video and reference
+uploads pass through ComfyUI's temp folder and are removed afterwards (deleted when the server
+runs on this machine, overwritten with a blank over HTTP otherwise); the history entry is deleted
+once the prompt has finished. This module never logs; `debug` writes terse lines to stderr only.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import struct
 import sys
 import time
 import uuid
+from pathlib import Path
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -79,10 +81,12 @@ class Frame:
 
 
 class ComfyClient:
-    def __init__(self, base_url: str, *, debug: bool = False, idle_timeout: float = 300.0) -> None:
+    def __init__(self, base_url: str, *, debug: bool = False, idle_timeout: float = 300.0, local_temp_dir: Path | None = None) -> None:
         self.base_url = base_url.rstrip("/")
         self.debug = debug
         self.idle_timeout = idle_timeout
+        # When ComfyUI runs on this machine, its temp folder: files are deleted there instead of blanked.
+        self.local_temp_dir = Path(local_temp_dir).expanduser() if local_temp_dir else None
         self._http = httpx.AsyncClient(base_url=self.base_url, timeout=httpx.Timeout(30.0, read=120.0))
 
     async def aclose(self) -> None:
@@ -116,6 +120,15 @@ class ComfyClient:
 
     async def system_stats(self) -> dict:
         return await self._json("GET", "/system_stats")
+
+    async def probe(self, timeout: float = 4.0) -> dict | None:
+        """Quick reachability check: /system_stats with a short timeout, None if it does not answer."""
+        try:
+            response = await self._http.get("/system_stats", timeout=timeout)
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPError, ValueError):
+            return None
 
     async def queue(self) -> dict:
         return await self._json("GET", "/queue")
@@ -183,14 +196,27 @@ class ComfyClient:
             raise ComfyError("ComfyUI did not accept the upload into its temp folder")
         return f"{result['name']} [temp]"
 
-    async def scrub_temp(self, token: str, subfolder: str = "") -> None:
-        """Overwrite a temp file (an uploaded reference or a fetched output) with a 1x1 blank PNG.
+    def _local_temp_path(self, name: str, subfolder: str = "") -> Path | None:
+        """The on-disk path of a temp file, only if it resolves inside the local temp folder."""
+        if not self.local_temp_dir:
+            return None
+        root = self.local_temp_dir.resolve()
+        path = (root / subfolder / name).resolve()
+        return path if path.is_relative_to(root) and path != root else None
 
-        ComfyUI has no delete endpoint; its temp folder is only cleared on restart.
-        Re-uploading under the same name with overwrite=true replaces the bytes.
+    async def scrub_temp(self, token: str, subfolder: str = "") -> None:
+        """Remove a temp file (an uploaded reference or a fetched output) from the ComfyUI server.
+
+        Local server: delete it from the temp folder. Remote server: ComfyUI has no delete endpoint and
+        clears temp only on restart, so re-upload a 1x1 blank PNG under the same name (overwrite=true).
         Accepts a `name [temp]` token or a bare filename.
         """
         name = token.removesuffix(" [temp]")
+        if self.local_temp_dir:
+            path = self._local_temp_path(name, subfolder)
+            if path is not None:
+                path.unlink(missing_ok=True)
+            return
         try:
             await self._json(
                 "POST",
@@ -230,6 +256,20 @@ class ComfyClient:
                 raise ComfyError("ComfyUI recorded an execution error for this prompt")
             await asyncio.sleep(0.25 * (attempt + 1))
         raise ComfyError(f"ComfyUI history has no output for node {node}")
+
+    def sweep_local_temp(self, prefix: str) -> int:
+        """Local server only: delete any temp files whose name starts with `prefix` (e.g. everything a
+        VideoHelperSuite output left, even if the job failed half-way). Returns the number removed."""
+        if not self.local_temp_dir or not prefix or not self.local_temp_dir.is_dir():
+            return 0
+        root = self.local_temp_dir.resolve()
+        removed = 0
+        for path in root.rglob(f"{prefix}*"):
+            target = path.resolve()
+            if target.is_file() and target.is_relative_to(root):
+                target.unlink(missing_ok=True)
+                removed += 1
+        return removed
 
     async def free_models(self) -> None:
         """Ask ComfyUI to unload every cached model and release memory (POST /free). Best effort."""
