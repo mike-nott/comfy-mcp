@@ -1,6 +1,6 @@
 """End-to-end against a real ComfyUI through the real MCP stdio transport.
 
-Run with: COMFY_MCP_LIVE=1 uv run pytest tests/test_live.py -s
+Run with: COMFY_MCP_LIVE_CUDA=1 COMFYUI_URL=http://<cuda-host>:8188 uv run pytest tests/test_live.py -s
 Optional: COMFYUI_URL, COMFY_MCP_OUTPUT_DIR (defaults to a temp dir here).
 """
 

@@ -49,7 +49,10 @@ def main(argv: list[str] | None = None) -> int:
         from .images import resolve_output_dir
 
         print(f"config: {settings.source or '(defaults)'}")
-        print(f"save folder (from here): {resolve_output_dir(settings.output_dir, settings.fallback_output_dir)}")
+        if settings.save_policy == "never":
+            print('save folder: none (save_policy is "never": results are handed out as download links)')
+        else:
+            print(f"save folder (from here): {resolve_output_dir(settings.output_dir, settings.fallback_output_dir)}")
 
         async def probe() -> int:
             reachable_default = False

@@ -152,3 +152,17 @@ def test_output_dir_resolution(tmp_path, monkeypatch):
         assert resolve_output_dir(None, fallback, cwd=locked) == fallback
     finally:
         os.chmod(locked, 0o700)
+
+
+async def test_remote_only_instance_with_default_down(tmp_path, fake_comfy):
+    """A box with no ComfyUI of its own: only remote servers, save_policy "never", default offline."""
+    settings = _settings(tmp_path)
+    remote = settings.servers["gpu-box"]
+    settings = Settings(servers={"gpu-box": remote}, default_server="gpu-box", save_policy="never", max_wait=30)
+    mcp = build_server(settings)
+    fake_comfy["down"].add(AI2)
+    status = _json(await mcp.call_tool("server_status", {}))
+    assert status["current_server"] == "GPU box" and status["servers"][0]["reachable"] is False
+    assert status["save_folder"].startswith("none")
+    with pytest.raises(ToolError, match="GPU box .* is not reachable"):
+        await mcp.call_tool("generate_image", {"prompt": "x"})

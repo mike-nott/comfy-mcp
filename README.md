@@ -66,6 +66,21 @@ default_image_model = "qwen21"
 - `name` is what you say to switch ("use the GPU box"); the table name (`gpu-box`) works too. Matching ignores case, spaces and punctuation.
 - Configs from 0.2.x (a single `comfyui_url` with top-level `[qwen21]` / `[minimax_h3]` tables) still load, as one server called "Default".
 - Environment overrides: `COMFYUI_URL` (the default server's URL), `COMFY_MCP_OUTPUT_DIR`, `COMFY_MCP_SAVE_POLICY`, `COMFY_MCP_MAX_WAIT`, `COMFY_MCP_HTTP_TOKEN`.
+- comfy-mcp does not need a ComfyUI on its own machine. A config can list only remote servers, and the default can be one that is often switched off: comfy-mcp still starts, `server_status` shows the server as not reachable, and generation calls say so until it is back or the session switches.
+
+## Reaching ComfyUI on another machine
+
+ComfyUI listens on `127.0.0.1` only unless told otherwise, so a ComfyUI that comfy-mcp reaches over the network needs three things on its own machine:
+
+1. **Listen on the network.** Start ComfyUI with `--listen 0.0.0.0` (or `--listen <its LAN address>`); the port stays 8188 unless you pass `--port`. With the Windows portable build, add `--listen 0.0.0.0` to the line in `run_nvidia_gpu.bat`; with ComfyUI Desktop, set the listen address in its server settings.
+2. **Open the port in the firewall**, ideally only to your local network:
+   - Windows (PowerShell as administrator): `New-NetFirewallRule -DisplayName "ComfyUI" -Direction Inbound -Protocol TCP -LocalPort 8188 -Action Allow -Profile Private`
+   - Linux with ufw: `sudo ufw allow from 192.168.0.0/16 to any port 8188 proto tcp` (use your own network's range)
+3. **ComfyUI inside WSL2:** WSL's default NAT networking hides the port from other machines. Either switch WSL to mirrored networking (`networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then `wsl --shutdown`) and allow the port through the Hyper-V firewall (`New-NetFirewallHyperVRule -Name ComfyUI -DisplayName "ComfyUI" -Direction Inbound -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Protocol TCP -LocalPorts 8188`), or forward the port from Windows with `netsh interface portproxy add v4tov4 listenport=8188 listenaddress=0.0.0.0 connectport=8188 connectaddress=<WSL address>` (the WSL address can change when WSL restarts).
+
+Check from the machine that runs comfy-mcp with `curl http://<comfyui-host>:8188/system_stats` or `comfy-mcp check`.
+
+ComfyUI has no login of its own: anyone who can reach the port can run jobs, upload files and read its output folder. Open it to a trusted home or office network only, never forward it from the internet, and narrow the firewall rule to the machines that run comfy-mcp if you can.
 
 ## Add to a host
 
@@ -90,13 +105,13 @@ command = "comfy-mcp"
 
 **Desktop apps** that support local (stdio) MCP servers, such as the Claude desktop app: add comfy-mcp with the command `comfy-mcp` in the app's MCP settings. Desktop apps have no project folder, so results go to `fallback_output_dir`. For apps that only accept remote MCP servers, use HTTP mode below.
 
-**Streamable HTTP clients** (browser chat UIs such as [vllm-chat](https://github.com/mike-nott/vllm-chat)): run the server once and point the client at `http://<host>:8765/mcp` with `Authorization: Bearer <token>`:
+**Streamable HTTP clients** (browser chat UIs such as [Local Chat](https://github.com/mike-nott/local-chat)): point the client at `http://<host>:8765/mcp` with `Authorization: Bearer <token>`. To try it in a terminal:
 
 ```bash
 COMFY_MCP_HTTP_TOKEN=$(openssl rand -hex 24) comfy-mcp --http   # or set [http] token in the config
 ```
 
-Over HTTP each MCP session has its own current server, starting on the default.
+To keep it running, see [Run in HTTP mode as a service](#run-in-http-mode-as-a-service). Over HTTP each MCP session has its own current server, starting on the default.
 
 ## Switching servers
 
@@ -108,6 +123,8 @@ Over HTTP each MCP session has its own current server, starting on the default.
 | a new session | Starts on `default_server` again. Switches are never remembered. |
 
 A job always finishes on the server it started on, even if the session switches in the meantime; `wait_for_job` and `fetch_result` follow it there. Every result says which server rendered it (`· on Laptop`).
+
+For client authors: a client that wants its own server picker can read `servers[]` (`id`, `name`, `current`, `default`, `reachable`) from `server_status` and call `use_server({"server": id})` for its MCP session. A failed switch returns `"switched": false` and leaves `current` where it was.
 
 ## Where files are saved
 
@@ -131,6 +148,120 @@ Authorization: Bearer <token>
 ```
 
 The file streams from memory with the right `Content-Type`, `Content-Disposition: attachment; filename="<date>-<time>-<seed>.<ext>"` and `Cache-Control: no-store`. A handle stays fetchable until 60 s after its first complete download (a retry window) or until `job_ttl`, whichever comes first; `HEAD` and aborted transfers do not use it up. Fetching the same job again returns the same handle, or a note that it was already downloaded, plus the preview. Clients should strip `download:` lines before passing results to the model. In HTTP mode `save=false` also returns handles instead of base64.
+
+## Run in HTTP mode as a service
+
+For a browser chat UI, or any client that only speaks Streamable HTTP, run comfy-mcp as a background service. Each machine that runs such a client runs its own instance, with its own config and token, and the client talks to the instance on its own machine. A machine without a GPU or ComfyUI can run one too, with only remote servers in its config (see [Reaching ComfyUI on another machine](#reaching-comfyui-on-another-machine)).
+
+The steps below work as written on Linux (systemd) and macOS (launchd).
+
+**1. Install uv and comfy-mcp**
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh     # skip if uv is installed; puts it in ~/.local/bin
+export PATH="$HOME/.local/bin:$PATH"                 # or open a new shell
+uv tool install git+https://github.com/mike-nott/comfy-mcp
+```
+
+**2. Write the HTTP instance's config and token**
+
+The service gets a config file of its own, so any stdio comfy-mcp on the same machine (Claude Code, OMP) keeps saving files to your working folder as before. Replace the servers with yours (`192.0.2.x` are placeholders); the model tables are explained in [Configure servers and models](#configure-servers-and-models).
+
+```bash
+mkdir -p ~/.config/comfy-mcp
+TOKEN=$(openssl rand -hex 24)
+cat > ~/.config/comfy-mcp/http.toml <<EOF
+default_server = "gpu-box"
+save_policy = "never"      # nothing written to disk; clients fetch full-size files with download links
+
+[servers.gpu-box]
+name = "GPU box"
+url = "http://192.0.2.10:8188"
+free_after = ["video"]
+default_image_model = "qwen21"
+default_video_model = "minimax_h3"
+[servers.gpu-box.models.qwen21]
+[servers.gpu-box.models.minimax_h3]
+
+[servers.second-gpu]
+name = "Second GPU"
+url = "http://192.0.2.11:8188"
+free_after = ["video"]
+default_image_model = "qwen21"
+[servers.second-gpu.models.qwen21]
+
+[http]
+host = "127.0.0.1"         # clients on this machine only; 0.0.0.0 accepts other machines
+port = 8765
+token = "$TOKEN"
+EOF
+chmod 600 ~/.config/comfy-mcp/http.toml
+echo "$TOKEN"              # the client asks for this once
+comfy-mcp --config ~/.config/comfy-mcp/http.toml check
+```
+
+`check` lists each server and whether it answers. It exits with status 2 while the default server is off, which is fine: the service starts anyway and reports the server as not reachable until it is back. If ComfyUI also runs on this machine, add it as a server with `temp_dir` set, like the laptop in the configuration example.
+
+**3a. Start at boot on Linux (systemd)**
+
+```bash
+sudo tee /etc/systemd/system/comfy-mcp.service >/dev/null <<EOF
+[Unit]
+Description=comfy-mcp (MCP over HTTP)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=$USER
+WorkingDirectory=$HOME
+ExecStart=$HOME/.local/bin/comfy-mcp --config $HOME/.config/comfy-mcp/http.toml --http
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now comfy-mcp
+systemctl status comfy-mcp --no-pager
+```
+
+Diagnostics: `journalctl -u comfy-mcp`. Only warnings are logged; add `--debug` to `ExecStart` for terse diagnostics.
+
+**3b. Start at login on macOS (launchd)**
+
+```bash
+cat > ~/Library/LaunchAgents/local.comfy-mcp-http.plist <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.comfy-mcp-http</string>
+  <key>ProgramArguments</key><array>
+    <string>$HOME/.local/bin/comfy-mcp</string>
+    <string>--config</string><string>$HOME/.config/comfy-mcp/http.toml</string>
+    <string>--http</string>
+  </array>
+  <key>WorkingDirectory</key><string>$HOME</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/comfy-mcp-http.log</string>
+</dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.comfy-mcp-http.plist
+```
+
+A LaunchAgent starts when you log in; with automatic login enabled that is at boot.
+
+**4. Check it and connect the client**
+
+```bash
+curl -i http://127.0.0.1:8765/mcp     # 401 with "WWW-Authenticate: Bearer": running and asking for the token
+```
+
+Point the client at `http://127.0.0.1:8765/mcp` with `Authorization: Bearer <token>` (the token printed in step 2). Full-size files arrive as download links: see [Delivering files to a browser user](#delivering-files-to-a-browser-user-http-mode).
+
+**Upgrading:** `uv tool upgrade comfy-mcp`, then `sudo systemctl restart comfy-mcp` (Linux) or `launchctl kickstart -k gui/$(id -u)/local.comfy-mcp-http` (macOS).
 
 ## Models
 
@@ -187,7 +318,8 @@ What it cannot control: ComfyUI's own console log records that a prompt ran and 
 ```bash
 uv sync
 uv run pytest                                  # unit tests, no ComfyUI needed
-COMFY_MCP_LIVE=1 uv run pytest tests/test_live.py -s   # real renders on your default server
+COMFY_MCP_LIVE=1 uv run pytest tests/test_live_default.py -s   # real renders on your default server
+COMFY_MCP_LIVE_CUDA=1 COMFYUI_URL=http://<cuda-host>:8188 uv run pytest tests/test_live.py -s   # Qwen + accelerated H3 on a CUDA server
 uv run mcp dev src/comfy_mcp/dev.py            # MCP Inspector
 ```
 

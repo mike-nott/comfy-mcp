@@ -251,6 +251,12 @@ def build_server(settings: Settings) -> MCPServer:
     def save_dir():
         return resolve_output_dir(settings.output_dir, settings.fallback_output_dir)
 
+    def save_folder_note() -> str:
+        """What server_status reports as the save folder; nothing is ever saved under save_policy "never"."""
+        if settings.save_policy == "never":
+            return "none (save_policy is \"never\": results are handed out as download links)"
+        return str(save_dir())
+
     def delivery(save: bool) -> str:
         """How full-size results leave: "file" (saved in the working or fallback folder), "handle" (download handle) or "base64"."""
         if settings.save_policy == "always":
@@ -598,7 +604,7 @@ def build_server(settings: Settings) -> MCPServer:
                     "models": list(rt.cfg.models),
                 }
             )
-        result: dict[str, Any] = {"current_server": here.cfg.name, "servers": servers, "save_folder": str(save_dir())}
+        result: dict[str, Any] = {"current_server": here.cfg.name, "servers": servers, "save_folder": save_folder_note()}
         if any(s["current"] and s["reachable"] for s in servers):
             status = await here.client.status()
             ours = {job.prompt_id for job in registry.active() if job.prompt_id}
